@@ -25,6 +25,43 @@
 
 容量：一个别名关系、一组终点地址、一项否定结果、一份普通回答各占一个条目；事实按合成线缆长度（名字不压缩）与整份回答一起计入 64 KiB 预算。新条目总是准入（单条超过字节预算除外），按"到期最早、并列按插入先后"淘汰旧条目腾出空间。一次交换取得的答案照常交付，即使容量无法留存全部事实；必要事实被汰掉后，依赖它的别名查询回到上游。
 
+## 托管模式与路由滚动切换
+
+省略 `max_active` 时行为与旧版完全一致（`resolve(query)` 直接转发与缓存）。传入 `max_active`（1–16）即启用托管模式，`max_pending`（0–64，默认 16）限制尚未开始的等待交换数：
+
+```python
+cache = DNSCache(default_addr, max_active=4, max_pending=32, clock=clock, timeout=2.0)
+request = cache.submit(query)          # 立即返回，不阻塞
+response = request.result(timeout=1.0) # 等待本调用者的响应；本地超时不撤销请求
+```
+
+- **合并与并行**：同一当前路由下、归一问题名 + QTYPE + QCLASS + RD 相同的未命中合并为一次上游交换（不同事务 ID、question 大小写、OPT 存在性与 UDP 上限各由调用方自行交付）。`max_active` 是全部路由共享的上游并发上限；有足够名额时相互独立的未命中并行前进。命中立即本地交付，不占任何名额。
+- **队列与名额**：等待交换按首次进入的先后（FIFO）取用上游名额；轮到队首时先按当时路由重查缓存，能本地回答就不占名额。`work_counts()` 返回一致快照 `(active, pending)`。等待队列满或未交付调用者达到 128 时 `submit()` 抛模块公开的 `DNSBusyError`；本地可立即交付的命中不受影响。
+- **撤销**：`request.cancel()` 只撤销这一个调用者（其余合并到同一交换的调用者不受影响），随后该调用者的 `result()` 抛 `concurrent.futures.CancelledError`。尚未开始的交换在最后一个调用者撤销时立刻释放队列名额且不出网；已开始的交换即使所有调用者都撤销也继续完成/失败、关闭套接字，再归还名额，其合格结果仍可更新仍有效路由的缓存。旧上游的失败照常传播给对应调用者。
+- **换表**：`replace_routes(default, zones)` 一次替换整张表（`zones` 至多 32 条，后缀到 `(IPv4 字符串, 端口)`），返回排空凭据。后缀按普通 ASCII 标签、可带末尾点、大小写不敏感比较，按完整标签取最长匹配（也匹配后缀名本身），无匹配走默认路由。归一后重复规则、无效地址或端口以 `ValueError` 拒绝且原表保持可用。切换后排队者按新表处理并保留排队先后；切换瞬间已开始的交换沿用原规则与地址、可向原调用者完成交付，但其迟到结果不写入新缓存、也不交给切换后使用不同规则的新调用者。规则被替换/删除后其旧事实不再命中，即使日后重新加回相同地址。
+- **排空**：凭据只覆盖本次退役的规则（按后缀 + 地址识别，别的规则仍在用同一地址不算在内）。其绑定的最后一个已开始交换关闭套接字后 `done()` 为真、`result(timeout=…)` 返回；无此类交换时立即完成。上一个排空未完成时再次换表抛 `RuntimeError`。判断"某地址可以下线"：等待该地址对应规则的凭据 `result()` 返回即可（相同地址若仍被其它规则使用，仍可能收到查询）。
+- **关闭**：`close()` 停止接收提交与换表（此后二者抛 `RuntimeError`），等已接收且未撤销的调用处理完、已开始的交换关闭套接字后返回，可重复调用。
+
+缓存容量与 64 KiB 预算、淘汰顺序、TTL 老化、报文校验与按调用截短在托管模式下同样适用；所有仍可命中的缓存（包括未变规则保留的旧事实）共用它们。
+
+`python3 demo_managed.py` 在回环上演示滚动切换（不访问公网、无 sleep）：
+
+```python
+cache = DNSCache(old_addr, max_active=1, max_pending=2)
+cache.replace_routes(old_addr, {"blue.test": old_addr})
+live = cache.submit(query(1, b"live.blue.test"))   # 旧上游：UDP 截断 -> TCP 挂起
+# 等 fixture 报出已进入 TCP 部分帧（demo 用 Event 同步，不用 sleep）
+drain = cache.replace_routes(new_addr, {"blue.test": new_addr})  # 触发退役
+# live 仍在旧 TCP 上完成交付；drain.done() 在旧套接字关闭前为 False
+assert not drain.done()
+drain.result()          # 旧交换清理完毕后返回 -> 旧地址可以下线
+try:
+    cache.submit(query(2, b"overflow.test"))        # 队列/名额满时
+except DNSBusyError:
+    ...                 # 稍后重试，或先 cancel() 掉不再需要的请求
+cache.close()
+```
+
 ## 本地示例
 
 `python3 demo.py` 启动本地 UDP+TCP fixture（不访问公网）：UDP 一律回 TC 截断包，TCP 返回 4 条 TXT 记录的完整答案（885 字节）。
@@ -57,3 +94,5 @@ cache.resolve(query(4, b"edge.example", AAAA))      # 直接查终点：AAAA 58�
 ## 测试
 
 Python 3.9+，仅标准库，不访问公网：`python3 -m unittest discover -s tests -v`。
+
+托管模式另有端到端验收 `tests/test_dns_cache_managed.py`（回环 UDP/TCP、Event 同步、无 sleep）：覆盖合并交付、排队/忙碌/撤销、1–16 与 0–64 边界、最长后缀与标签边界、退役规则的事实隔离、排空凭据在旧 TCP 完成/失败前后的行为、`close()` 收尾，以及"别名回填让排队终点本地完成、随后把终点划给更具体规则仍各自出网"。

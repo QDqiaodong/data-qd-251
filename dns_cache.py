@@ -21,7 +21,8 @@ import socket
 import struct
 import threading
 import time
-from collections import OrderedDict, namedtuple
+from collections import OrderedDict, deque, namedtuple
+from concurrent.futures import CancelledError, TimeoutError as FutureTimeoutError
 
 _TYPE_A = 1
 _TYPE_CNAME = 5
@@ -40,6 +41,105 @@ _TC_BIT = 0x02
 _MAX_ANSWER_RECORDS = 16
 
 _UPSTREAM = object()  # _lookup_facts sentinel: caller's question goes upstream
+
+# Route identity used by plain (unmanaged) mode.  Managed mode uses
+# generated rules of the same shape: (suffix, address, generation).
+_PLAIN_ROUTE = (None, None, 0)
+
+# Managed-mode limits.
+_MAX_ACTIVE = 16
+_MAX_PENDING = 64
+_MAX_ROUTES = 32
+_MAX_WAITERS = 128
+_MODE_KEY = object()  # key prefix for the single domain-separated tuple
+
+
+class DNSBusyError(Exception):
+    """Raised by submit() when managed-mode waiting capacity is exhausted.
+
+    This covers both the pending-exchange queue (``max_pending``) and the
+    number of undelivered callers (128).  An exchange that is already
+    coalesced onto counts once.
+    """
+
+
+def _normalize_suffix(suffix):
+    """Fold one ASCII DNS suffix for comparison; return its label bytes.
+
+    The trailing dot is optional and labels compare case-insensitively.
+    Empty labels (other than the optional final dot) are rejected.
+    """
+    if isinstance(suffix, bytes):
+        try:
+            suffix = suffix.decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("suffix must be ASCII") from None
+    elif not isinstance(suffix, str):
+        raise ValueError("suffix must be a string")
+    if suffix.endswith("."):
+        suffix = suffix[:-1]
+    if not suffix:
+        raise ValueError("suffix must not be empty")
+    labels = suffix.split(".")
+    wire = []
+    for label in labels:
+        if not label or len(label) > 63:
+            raise ValueError("invalid DNS suffix label")
+        try:
+            raw = label.encode("ascii")
+        except UnicodeEncodeError:
+            raise ValueError("suffix must be ASCII") from None
+        if b"." in raw:
+            raise ValueError("invalid DNS suffix label")
+        wire.append(raw.lower())
+    name = b".".join(wire)
+    if sum(map(len, wire)) + len(wire) - 1 > 253:
+        raise ValueError("DNS suffix too long")
+    return name
+
+
+def _normalize_address(address):
+    """Validate an (IPv4 dotted string, port) upstream address."""
+    if not isinstance(address, (tuple, list)) or len(address) != 2:
+        raise ValueError("upstream must be an (IPv4 address, port) pair")
+    host, port = address
+    if not isinstance(host, str):
+        raise ValueError("upstream address must be a dotted IPv4 string")
+    try:
+        packed = socket.inet_aton(host)
+    except OSError:
+        raise ValueError("invalid IPv4 address") from None
+    if socket.inet_ntoa(packed) != host:
+        raise ValueError("invalid IPv4 address")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ValueError("upstream port out of range")
+    return host, port
+
+
+def _normalize_routes(default, zones):
+    """Validate a route table; return (default, zones) with frozen suffixes."""
+    default = _normalize_address(default)
+    if zones is None:
+        zones = {}
+    try:
+        items = list(zones.items())
+    except AttributeError:
+        raise ValueError("zones must be a suffix->address mapping") from None
+    if len(items) > _MAX_ROUTES:
+        raise ValueError("too many zone rules")
+    normalized = {}
+    for suffix, address in items:
+        name = _normalize_suffix(suffix)
+        if name in normalized:
+            raise ValueError("duplicate zone rule after normalization")
+        normalized[name] = _normalize_address(address)
+    return default, normalized
+
+
+def _suffix_matches(name, suffix):
+    """True when suffix labels are a (possibly whole) tail of name."""
+    return name == suffix or name.endswith(b"." + suffix)
+
 
 
 def _name_end(packet, offset):
@@ -381,11 +481,18 @@ class DNSCache:
     (ties broken by insertion order).  Zero-TTL facts apply only to the
     exchange that carried them -- including invalidation of conflicting
     older data -- and are not retained.
+
+    Passing ``max_active`` opts into managed mode: at most that many
+    upstream exchanges run at once, identical misses coalesce, and
+    ``replace_routes``/``close`` manage rolling route changes.  Omitting
+    it keeps the historical single-upstream, one-exchange-per-call
+    behaviour.
     """
 
     MAX_TOTAL_BYTES = 64 * 1024
 
-    def __init__(self, upstream, *, capacity=16, clock=time.monotonic, timeout=2.0):
+    def __init__(self, upstream, *, capacity=16, clock=time.monotonic, timeout=2.0,
+                 max_active=None, max_pending=16):
         if capacity < 1:
             raise ValueError("capacity must be positive")
         self.upstream, self.capacity, self.clock, self.timeout = upstream, capacity, clock, timeout
@@ -393,8 +500,84 @@ class DNSCache:
         self._bytes = 0
         self._lock = threading.Lock()
         self.hits = self.misses = 0
+        self._managed = max_active is not None
+        if not self._managed:
+            # max_pending only has meaning with managed scheduling; keep
+            # the historical constructor usable while still validating it.
+            if not isinstance(max_pending, int) or isinstance(max_pending, bool) \
+                    or not 0 <= max_pending <= _MAX_PENDING:
+                raise ValueError("max_pending must be an integer from 0 to 64")
+            return
+        if not isinstance(max_active, int) or isinstance(max_active, bool) \
+                or not 1 <= max_active <= _MAX_ACTIVE:
+            raise ValueError("max_active must be an integer from 1 to 16")
+        if not isinstance(max_pending, int) or isinstance(max_pending, bool) \
+                or not 0 <= max_pending <= _MAX_PENDING:
+            raise ValueError("max_pending must be an integer from 0 to 64")
+        self.max_active, self.max_pending = max_active, max_pending
+        # One condition guards the cache, the scheduler, and every route
+        # generation, so a submit/cancel/replace/complete is always
+        # explainable by a single lock order.
+        self._cond = threading.Condition(self._lock)
+        self._default = _normalize_address(upstream)
+        self._zones = {}
+        self._current = {}         # suffix (or None) -> live rule identity
+        self._gen = 0
+        self._install_rules()
+        self._queue = deque()      # pending exchanges in first-wait order
+        self._exchanges = {}       # (name, qtype, qclass, rd, rule) -> exchange
+        self._active_exchanges = set()  # started, not yet cleaned up
+        self._active = 0           # upstream exchanges holding a slot
+        self._waiters = 0          # undelivered callers holding a request slot
+        self._closing = False
+        self._close_waiters = []   # Events for threads blocked in close()
+        self._drain = None         # outstanding drain credential, if any
+
+    # -- managed-mode rule bookkeeping ---------------------------------
+
+    def _install_rules(self):
+        """Rebuild the live rule identities from ``_default``/``_zones``.
+
+        A rule keeps its identity only while the same suffix maps to the
+        same address in consecutive tables.  Removing a rule and later
+        re-adding the same address therefore produces a new identity, so
+        no old fact can resurface.
+        """
+        previous = self._current
+        current = {}
+        for suffix, address in self._zones.items():
+            rule = previous.get(suffix)
+            if rule is None or rule[1] != address:
+                self._gen += 1
+                rule = (suffix, address, self._gen)
+            current[suffix] = rule
+        rule = previous.get(None)
+        if rule is None or rule[1] != self._default:
+            self._gen += 1
+            rule = (None, self._default, self._gen)
+        current[None] = rule
+        self._current = current
+
+    def _current_rule(self, name):
+        """The rule the current table selects for ``name`` (longest suffix)."""
+        best = None
+        for suffix in self._zones:
+            if _suffix_matches(name, suffix) and (best is None or len(suffix) > len(best)):
+                best = suffix
+        return self._current[best]
+
+    def _route_still_live(self, rule):
+        return self._current.get(rule[0]) is rule
+
+    def _route_addr(self, rule):
+        return rule[1]
 
     def resolve(self, query):
+        if self._managed:
+            return self.submit(query).result(timeout=None)
+        return self._resolve_legacy(query)
+
+    def _resolve_legacy(self, query):
         q_end, name, qtype, qclass, udp_size = _validate_query(query)
         if query[2] & 0x80 or query[2] & 0x78:
             raise ValueError("only standard DNS queries are supported")
@@ -403,37 +586,39 @@ class DNSCache:
         rd = query[2] & 0x01
         reusable = qclass == _CLASS_IN and qtype in (_TYPE_A, _TYPE_AAAA)
         now = self.clock()
+        plan = self._lookup_facts(name, qtype, qclass, rd, now, _PLAIN_ROUTE)
         with self._lock:
-            plan = self._lookup_facts(name, qtype, qclass, rd, now) if reusable else None
             if plan is not None and plan is not _UPSTREAM:
                 self.hits += 1
                 return self._synthesize(plan, query, q_end, has_edns, cap, now)
             if plan is None:
-                key = ("msg", name, qtype, qclass, rd)
+                key = self._plain_key(("msg", name, qtype, qclass, rd))
                 entry = self._valid_entry(key, now)
                 if entry is not None:
                     self._entries.move_to_end(key)
                     self.hits += 1
                     return self._deliver(entry.data, entry.stored_at, query, q_end, has_edns, cap, now)
             self.misses += 1
-        stored, stored_at, lifetime, facts = self._fetch(query, q_end, name, qtype, qclass)
+        stored, stored_at, lifetime, facts = self._fetch(self.upstream, query, q_end, name, qtype, qclass)
         if facts is not None:
             with self._lock:
-                self._apply_facts(facts, name, qtype, qclass, rd, stored_at)
+                self._apply_facts(_PLAIN_ROUTE, facts, name, qtype, qclass, rd, stored_at)
         elif lifetime:
-            self._store(("msg", name, qtype, qclass, rd), stored, stored_at, lifetime)
+            with self._lock:
+                self._insert(self._plain_key(("msg", name, qtype, qclass, rd)),
+                             stored_at + lifetime, len(stored), stored_at, "msg", stored)
         return self._deliver(stored, stored_at, query, q_end, has_edns, cap, self.clock())
 
-    def _fetch(self, query, q_end, name, qtype, qclass):
+    def _fetch(self, address, query, q_end, name, qtype, qclass):
         upstream_query = _upstream_query(query, q_end)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(self.timeout)
-            sock.sendto(upstream_query, self.upstream)
+            sock.sendto(upstream_query, address)
             response, _ = sock.recvfrom(65535)
         _check_response_match(query, name, qtype, qclass, response)
         if response[2] & _TC_BIT:
             # Never forward or cache a truncated UDP packet: retry over TCP.
-            response = self._tcp_exchange(upstream_query)
+            response = self._tcp_exchange(address, upstream_query)
             _check_response_match(query, name, qtype, qclass, response)
             if response[2] & _TC_BIT:
                 raise ValueError("upstream TCP response is still truncated")
@@ -456,10 +641,10 @@ class DNSCache:
         lifetime = min(ttls) if ttls and not response[3] & 0x0F else 0
         return bytes(stored), self.clock(), lifetime, facts
 
-    def _tcp_exchange(self, request):
+    def _tcp_exchange(self, address, request):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(self.timeout)
-            sock.connect(self.upstream)
+            sock.connect(address)
             sock.sendall(struct.pack("!H", len(request)) + request)
             (length,) = struct.unpack("!H", _recv_exactly(sock, 2))
             if not length:
@@ -468,7 +653,8 @@ class DNSCache:
 
     def _store(self, key, stored, stored_at, lifetime):
         with self._lock:
-            self._insert(key, stored_at + lifetime, len(stored), stored_at, "msg", stored)
+            self._insert(self._plain_key(key), stored_at + lifetime, len(stored),
+                         stored_at, "msg", stored)
 
     def _insert(self, key, expiry, size, stored_at, kind, data):
         # Caller must hold the lock.  New entries are always admitted
@@ -499,7 +685,15 @@ class DNSCache:
         self._delete(key)
         return None
 
-    def _lookup_facts(self, name, qtype, qclass, rd, now):
+    @staticmethod
+    def _key(route, parts):
+        """Cache key namespaced by the producing route rule."""
+        return (_MODE_KEY, route) + tuple(parts)
+
+    def _plain_key(self, parts):
+        return self._key(_PLAIN_ROUTE, parts)
+
+    def _lookup_facts(self, name, qtype, qclass, rd, now, route):
         """Resolve reusable facts into a synthesis plan.
 
         Returns (alias_entry, fact_key, fact_entry) for a local answer,
@@ -507,86 +701,111 @@ class DNSCache:
         may still apply), or _UPSTREAM when a valid alias exists but the
         terminal evidence is missing -- the caller's original question
         then goes upstream as-is; no terminal-only lookup is performed.
+        All keys are scoped to ``route`` so facts never cross rules.
         """
-        alias_key = ("alias", name, qclass, rd)
+        alias_key = self._key(route, ("alias", name, qclass, rd))
         alias_entry = self._valid_entry(alias_key, now)
         if alias_entry is not None:
-            found = self._terminal_fact(alias_entry.data[0], qtype, qclass, rd, now)
+            found = self._terminal_fact(route, alias_entry.data[0], qtype, qclass, rd, now)
             if found is None:
                 return _UPSTREAM
             self._entries.move_to_end(alias_key)
             return alias_entry, found[0], found[1]
-        found = self._terminal_fact(name, qtype, qclass, rd, now)
+        found = self._terminal_fact(route, name, qtype, qclass, rd, now)
         if found is None:
             return None
         return None, found[0], found[1]
 
-    def _terminal_fact(self, terminal, qtype, qclass, rd, now):
-        for key in (("nx", terminal, qclass, rd),
-                    ("nodata", terminal, qtype, qclass, rd),
-                    ("addr", terminal, qtype, qclass, rd)):
+    def _local_answer(self, name, qtype, qclass, rd, reusable, query, q_end,
+                      has_edns, cap, now, rule):
+        """Try to answer from shared facts or a whole response.
+
+        Returns ``(msg, pending_alias)``; ``msg`` is None when nothing is
+        locally answerable.  ``pending_alias`` is True when all evidence
+        is present except the terminal group, so a miss may be coalesced
+        with an identical direct terminal query on the same rule.
+        """
+        plan = self._lookup_facts(name, qtype, qclass, rd, now, rule) if reusable else None
+        if plan is not None and plan is not _UPSTREAM:
+            return self._synthesize(plan, query, q_end, has_edns, cap, now), False
+        if plan is None:
+            key = self._key(rule, ("msg", name, qtype, qclass, rd))
+            entry = self._valid_entry(key, now)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return (self._deliver(entry.data, entry.stored_at, query, q_end,
+                                      has_edns, cap, now), False)
+        return None, plan is _UPSTREAM
+
+    def _terminal_fact(self, route, terminal, qtype, qclass, rd, now):
+        for key in (self._key(route, ("nx", terminal, qclass, rd)),
+                    self._key(route, ("nodata", terminal, qtype, qclass, rd)),
+                    self._key(route, ("addr", terminal, qtype, qclass, rd))):
             entry = self._valid_entry(key, now)
             if entry is not None:
                 self._entries.move_to_end(key)
                 return key, entry
         return None
 
-    def _apply_facts(self, facts, name, qtype, qclass, rd, stored_at):
+    def _apply_facts(self, route, facts, name, qtype, qclass, rd, stored_at):
         """Atomically replace conflicting cached data with new evidence.
 
         The lock must be held.  Invalidations happen even for zero-TTL
         evidence; only positive-lifetime facts are retained.
         """
+        def key(*parts):
+            return self._key(route, parts)
+
         if facts.alias is not None:
             # The name is an alias: it leaves any terminal role, and the
             # new relation replaces any previous one -- only the new
             # target is recognised from now on.
-            self._drop_terminal(name, qclass, rd)
-            self._delete(("alias", name, qclass, rd))
+            self._drop_terminal(route, name, qclass, rd)
+            self._delete(key("alias", name, qclass, rd))
             target, cname_ttl = facts.alias
             if cname_ttl:
-                self._insert(("alias", name, qclass, rd), stored_at + cname_ttl,
+                self._insert(key("alias", name, qclass, rd), stored_at + cname_ttl,
                              12 + len(_encode_name(target)), stored_at, "alias", facts.alias)
         else:
             # A direct answer: the name is a terminal, not an alias.
-            self._delete(("alias", name, qclass, rd))
+            self._delete(key("alias", name, qclass, rd))
         terminal = facts.terminal
         # Terminal evidence means the terminal name itself is no alias.
-        self._delete(("alias", terminal, qclass, rd))
+        self._delete(key("alias", terminal, qclass, rd))
         if facts.kind == "addr":
-            self._drop_type(terminal, qtype, qclass, rd)
+            self._drop_type(route, terminal, qtype, qclass, rd)
             if facts.lifetime:
                 size = sum(len(_encode_name(terminal)) + 10 + len(rdata)
                            for _, rdata in facts.payload)
-                self._insert(("addr", terminal, qtype, qclass, rd),
+                self._insert(key("addr", terminal, qtype, qclass, rd),
                              stored_at + facts.lifetime, size, stored_at,
                              "addr", (facts.ra, facts.payload))
         elif facts.kind == "nodata":
-            self._drop_type(terminal, qtype, qclass, rd)
+            self._drop_type(route, terminal, qtype, qclass, rd)
             if facts.lifetime:
-                self._insert(("nodata", terminal, qtype, qclass, rd),
+                self._insert(key("nodata", terminal, qtype, qclass, rd),
                              stored_at + facts.lifetime, _soa_wire_size(facts.payload),
                              stored_at, "nodata", (facts.ra, facts.payload, facts.lifetime))
         else:  # "nx": the terminal name is gone for both address types
-            self._drop_type(terminal, _TYPE_A, qclass, rd)
-            self._drop_type(terminal, _TYPE_AAAA, qclass, rd)
-            self._delete(("nx", terminal, qclass, rd))
+            self._drop_type(route, terminal, _TYPE_A, qclass, rd)
+            self._drop_type(route, terminal, _TYPE_AAAA, qclass, rd)
+            self._delete(key("nx", terminal, qclass, rd))
             if facts.lifetime:
-                self._insert(("nx", terminal, qclass, rd),
+                self._insert(key("nx", terminal, qclass, rd),
                              stored_at + facts.lifetime, _soa_wire_size(facts.payload),
                              stored_at, "nx", (facts.ra, facts.payload, facts.lifetime))
 
-    def _drop_type(self, terminal, qtype, qclass, rd):
+    def _drop_type(self, route, terminal, qtype, qclass, rd):
         """Forget every cached answer for one terminal name and query type."""
-        self._delete(("addr", terminal, qtype, qclass, rd))
-        self._delete(("nodata", terminal, qtype, qclass, rd))
-        self._delete(("nx", terminal, qclass, rd))
-        self._delete(("msg", terminal, qtype, qclass, rd))
+        self._delete(self._key(route, ("addr", terminal, qtype, qclass, rd)))
+        self._delete(self._key(route, ("nodata", terminal, qtype, qclass, rd)))
+        self._delete(self._key(route, ("nx", terminal, qclass, rd)))
+        self._delete(self._key(route, ("msg", terminal, qtype, qclass, rd)))
 
-    def _drop_terminal(self, name, qclass, rd):
+    def _drop_terminal(self, route, name, qclass, rd):
         """A name that turned into an alias leaves its terminal role."""
-        self._drop_type(name, _TYPE_A, qclass, rd)
-        self._drop_type(name, _TYPE_AAAA, qclass, rd)
+        self._drop_type(route, name, _TYPE_A, qclass, rd)
+        self._drop_type(route, name, _TYPE_AAAA, qclass, rd)
 
     def _synthesize(self, plan, query, q_end, has_edns, cap, now):
         """Build a local answer from reusable facts.
@@ -598,7 +817,9 @@ class DNSCache:
         remaining validity.
         """
         alias_entry, fact_key, fact_entry = plan
-        kind = fact_key[0]
+        # Keys are (_MODE_KEY, route, kind, name[, qtype], qclass, rd).
+        kind = fact_key[2]
+        terminal = fact_key[3]
         answers = []
         authorities = []
         if alias_entry is not None:
@@ -610,9 +831,10 @@ class DNSCache:
         if kind == "addr":
             ra, records = fact_entry.data
             age = max(0, int(now - fact_entry.stored_at))
-            owner = _encode_name(fact_key[1]) if alias_entry is not None else b"\xc0\x0c"
+            qtype = fact_key[4]
+            owner = _encode_name(terminal) if alias_entry is not None else b"\xc0\x0c"
             for ttl, rdata in records:
-                answers.append(owner + struct.pack("!HHIH", fact_key[2], _CLASS_IN,
+                answers.append(owner + struct.pack("!HHIH", qtype, _CLASS_IN,
                                                    max(0, ttl - age), len(rdata)) + rdata)
             rcode = _RCODE_NOERROR
         else:
@@ -653,3 +875,482 @@ class DNSCache:
             return _truncate_message(msg, cap, q_end, has_edns)
         msg[2] &= ~_TC_BIT & 0xFF
         return msg
+
+
+
+    # ------------------------------------------------------------------
+    # Managed mode: coalesced misses, FIFO admission, route rotation.
+    # ------------------------------------------------------------------
+
+    def submit(self, query):
+        """Validate and enqueue a query; return a DNSRequest immediately.
+
+        Identical outstanding misses on the same current rule share one
+        upstream exchange.  Hits are answered without taking an exchange
+        or caller slot.  Raises ValueError for an invalid query and
+        DNSBusyError when the pending queue or the undelivered-caller
+        budget (128) is full.
+        """
+        if not self._managed:
+            raise RuntimeError("submit requires max_active")
+        q_end, name, qtype, qclass, udp_size = _validate_query(query)
+        if query[2] & 0x80 or query[2] & 0x78:
+            raise ValueError("only standard DNS queries are supported")
+        replay = bytes(query)
+        has_edns = udp_size is not None
+        cap = udp_size if has_edns else _MIN_UDP_PAYLOAD
+        rd = query[2] & 0x01
+        reusable = qclass == _CLASS_IN and qtype in (_TYPE_A, _TYPE_AAAA)
+        with self._cond:
+            if self._closing:
+                raise RuntimeError("cache is closing")
+            now = self.clock()
+            rule = self._current_rule(name)
+            msg, _ = self._local_answer(
+                name, qtype, qclass, rd, reusable, replay, q_end, has_edns, cap, now, rule)
+            if msg is not None:
+                self.hits += 1
+                return DNSRequest(self, None, replay, q_end, has_edns, cap, msg)
+            if self._waiters >= _MAX_WAITERS:
+                raise DNSBusyError("too many undelivered callers")
+            exchange = self._find_waiting(name, qtype, qclass, rd, rule)
+            if exchange is None:
+                # A wait place is only needed when every upstream slot is
+                # busy; otherwise _pump starts this exchange immediately.
+                if self._active >= self.max_active and len(self._queue) >= self.max_pending:
+                    raise DNSBusyError("pending exchange queue is full")
+                exchange = _Exchange(rule, name, qtype, qclass, rd, reusable,
+                                     replay, q_end, has_edns, cap)
+                self._exchanges[(name, qtype, qclass, rd, rule)] = exchange
+                self._queue.append(exchange)
+            request = DNSRequest(self, exchange, replay, q_end, has_edns, cap, None)
+            exchange.requests.append(request)
+            self._waiters += 1
+            self.misses += 1
+            self._pump()
+        return request
+
+    def _find_waiting(self, name, qtype, qclass, rd, rule):
+        """An outstanding exchange on ``rule`` for the same question.
+
+        Coalescing ignores transaction ID, question case, OPT presence
+        and the caller's UDP size: all live in the per-caller replay.
+        Retired exchanges are never reused by post-switch callers.
+        """
+        exchange = self._exchanges.get((name, qtype, qclass, rd, rule))
+        if exchange is not None and exchange.state in ("pending", "active"):
+            return exchange
+        return None
+
+    def _forget(self, exchange):
+        """Drop the coalescing entry for an exchange, if it is still ours."""
+        key = (exchange.name, exchange.qtype, exchange.qclass,
+               exchange.rd, exchange.rule)
+        if self._exchanges.get(key) is exchange:
+            del self._exchanges[key]
+
+    def work_counts(self):
+        """(active, pending) under one consistent snapshot."""
+        with self._cond:
+            return self._active, len(self._queue)
+
+    def _pump(self):
+        """Start FIFO pending exchanges while upstream slots are free.
+
+        Caller holds the lock.  Each item is re-checked against the
+        current table as it reaches the head: if the queue's movement or
+        another exchange filled the answer, it completes locally without
+        an upstream slot.  Pending items follow the table in force now.
+        """
+        while self._queue and self._active < self.max_active:
+            exchange = self._queue.popleft()
+            if not exchange.requests:
+                exchange.state = "done"
+                self._forget(exchange)
+                continue
+            rule = self._current_rule(exchange.name)
+            exchange.rule = rule
+            now = self.clock()
+            msg, _ = self._local_answer(
+                exchange.name, exchange.qtype, exchange.qclass, exchange.rd,
+                exchange.reusable, exchange.replay, exchange.q_end,
+                exchange.has_edns, exchange.cap, now, rule)
+            if msg is not None:
+                self._complete_local(exchange, now)
+                continue
+            exchange.state = "active"
+            self._active += 1
+            self._active_exchanges.add(exchange)
+            threading.Thread(target=self._worker, args=(exchange,),
+                             name="dns-cache-exchange", daemon=True).start()
+
+    def _worker(self, exchange):
+        try:
+            stored, stored_at, lifetime, facts = self._fetch(
+                self._route_addr(exchange.rule), exchange.replay, exchange.q_end,
+                exchange.name, exchange.qtype, exchange.qclass)
+        except BaseException as exc:
+            with self._cond:
+                self._complete_exchange(exchange, None, None, exc)
+                self._pump()
+            return
+        with self._cond:
+            self._complete_exchange(exchange, stored, stored_at, None,
+                                    lifetime=lifetime, facts=facts)
+            self._pump()
+
+    def _complete_local(self, exchange, now):
+        """Deliver a queued exchange from shared facts; no upstream slot."""
+        exchange.state = "done"
+        self._forget(exchange)
+        for request in exchange.requests:
+            if request._event.is_set():
+                continue
+            try:
+                msg, _ = request._local_answer(now)
+            except BaseException as exc:
+                request._abort(exc)
+            else:
+                request._answer(msg)
+            self._waiters -= 1
+        self.hits += 1
+        self._cond.notify_all()
+        self._wake_close()
+
+    def _complete_exchange(self, exchange, stored, stored_at, exc,
+                           lifetime=0, facts=None):
+        """Cache the outcome if the rule is live, then deliver to callers.
+
+        A started exchange on a live rule still updates the cache even
+        if every caller cancelled.  A retired rule's late result is
+        neither cached nor delivered.
+        """
+        exchange.state = "done"
+        self._active -= 1
+        self._active_exchanges.discard(exchange)
+        self._forget(exchange)
+        live = self._route_still_live(exchange.rule)
+        if exc is None and live:
+            if facts is not None:
+                self._apply_facts(exchange.rule, facts, exchange.name, exchange.qtype,
+                                  exchange.qclass, exchange.rd, stored_at)
+            elif lifetime:
+                self._insert(self._key(exchange.rule,
+                                       ("msg", exchange.name, exchange.qtype,
+                                        exchange.qclass, exchange.rd)),
+                             stored_at + lifetime, len(stored), stored_at, "msg", stored)
+        for request in exchange.requests:
+            if request._event.is_set():
+                continue
+            if exc is not None:
+                # Old upstream failures keep propagating to their callers.
+                request._abort(exc)
+            else:
+                self._deliver_request(exchange, request, stored, stored_at)
+            self._waiters -= 1
+        if exchange.drain is not None:
+            exchange.drain._finish()
+        self._cond.notify_all()
+        self._wake_close()
+
+    def _deliver_request(self, exchange, request, stored, stored_at):
+        """Answer one caller from the now-updated cache for the exchange.
+
+        Every caller shares an exchange only when their normalised
+        question matches, but each has its own transaction ID, question
+        case, OPT presence and UDP cap.  After the exchange's facts are
+        applied, a local lookup reproduces this caller's own wire
+        response (including truncation); the representative's stored
+        response is the fallback for shapes that are not reusable.
+        """
+        try:
+            msg, _ = self._local_answer(
+                request._name, request._qtype, request._qclass, request._rd,
+                request._reusable, request._replay, request._q_end,
+                request._has_edns, request._cap, self.clock(), exchange.rule)
+        except BaseException as local_exc:
+            request._abort(local_exc)
+            return
+        if msg is not None:
+            request._answer(msg)
+        else:
+            request._deliver(stored, stored_at)
+
+
+    def _drop_pending(self, exchange):
+        """Remove an unstarted exchange whose callers all cancelled."""
+        try:
+            self._queue.remove(exchange)
+        except ValueError:
+            pass
+        exchange.state = "done"
+        self._forget(exchange)
+
+    def _wake_close(self):
+        if (self._close_waiters and self._active == 0 and not self._queue
+                and self._waiters == 0):
+            for event in self._close_waiters:
+                event.set()
+
+    def replace_routes(self, default, zones):
+        """Install a new route table; return its drain credential.
+
+        The table takes effect at once for lookups and for pending
+        exchanges, whose FIFO order is preserved.  Exchanges already
+        started keep their old rule and address; their late results are
+        not cached and are not handed to callers that arrived after the
+        switch.  The credential completes when every exchange bound to
+        a removed or changed rule has released its sockets.  A second
+        call while the previous drain is outstanding raises RuntimeError;
+        so does any call after close() began.
+        """
+        if not self._managed:
+            raise RuntimeError("route replacement requires managed mode")
+        new_default, new_zones = _normalize_routes(default, zones)
+        with self._cond:
+            if self._closing:
+                raise RuntimeError("cache is closing")
+            if self._drain is not None and not self._drain.done():
+                raise RuntimeError("previous route drain is still in progress")
+            retired = set()
+            for suffix, address in self._zones.items():
+                if new_zones.get(suffix) != address:
+                    retired.add((suffix, address))
+            if new_default != self._default:
+                retired.add((None, self._default))
+            self._default, self._zones = new_default, dict(new_zones)
+            self._install_rules()
+            # Pending exchanges have not started: follow the new table,
+            # keeping first-wait order.  If two pending items collapse
+            # onto the same question and rule, they share one exchange.
+            for exchange in list(self._queue):
+                self._forget(exchange)
+                exchange.rule = self._current_rule(exchange.name)
+                key = (exchange.name, exchange.qtype, exchange.qclass,
+                       exchange.rd, exchange.rule)
+                incumbent = self._exchanges.get(key)
+                if incumbent is not None and incumbent is not exchange:
+                    incumbent.requests.extend(exchange.requests)
+                    for request in exchange.requests:
+                        request._exchange = incumbent
+                    incumbent.cancelled += exchange.cancelled
+                    self._queue.remove(exchange)
+                    exchange.state = "done"
+                else:
+                    self._exchanges[key] = exchange
+            drain = _Drain(self)
+            for exchange in list(self._active_exchanges):
+                if (exchange.rule[0], exchange.rule[1]) in retired:
+                    exchange.drain = drain
+                    drain._attach()
+            drain._seal()
+            self._drain = drain
+            self._cond.notify_all()
+            return drain
+
+    def close(self):
+        """Stop accepting work, then wait for accepted work to finish.
+
+        Pending exchanges are started under the live table; every started
+        exchange releases its sockets, and every caller that was not
+        cancelled receives its response, before close() returns.  Safe
+        to call repeatedly; concurrent callers share the wait.
+        """
+        if not self._managed:
+            raise RuntimeError("close requires managed mode")
+        with self._cond:
+            self._closing = True
+            event = threading.Event()
+            self._close_waiters.append(event)
+            self._pump()
+            if self._active == 0 and not self._queue and self._waiters == 0:
+                event.set()
+        event.wait()
+
+
+class _Exchange:
+    """A coalesced miss in managed mode, shared by one or more callers.
+
+    ``rule`` is re-selected from the live table while the exchange is
+    pending and frozen when it starts.  ``state`` moves pending ->
+    active -> done; an active exchange holds exactly one upstream slot
+    until both UDP and any TCP socket are closed.
+    """
+
+    __slots__ = ("rule", "name", "qtype", "qclass", "rd", "reusable",
+                 "replay", "q_end", "has_edns", "cap",
+                 "requests", "cancelled", "state", "drain")
+
+    def __init__(self, rule, name, qtype, qclass, rd, reusable,
+                 replay, q_end, has_edns, cap):
+        self.rule = rule
+        self.name, self.qtype, self.qclass, self.rd = name, qtype, qclass, rd
+        self.reusable = reusable
+        self.replay = replay          # representative caller's query bytes
+        self.q_end = q_end
+        self.has_edns = has_edns
+        self.cap = cap
+        self.requests = []
+        self.cancelled = 0            # callers that withdrew
+        self.state = "pending"
+        self.drain = None             # drain credential bound at switch
+
+
+class DNSRequest:
+    """One caller's query in managed mode.
+
+    ``result()`` waits for (and returns) this caller's own wire response;
+    a local timeout never withdraws the request.  A successful
+    ``cancel()`` removes only this caller and then makes ``result()``
+    raise ``CancelledError``.  Both may be called from other threads
+    while a caller is waiting.
+    """
+
+    __slots__ = ("_cache", "_exchange", "_replay", "_q_end", "_has_edns",
+                 "_cap", "_name", "_qtype", "_qclass", "_rd", "_reusable",
+                 "_event", "_cancelled", "_cancelled_result", "_value")
+
+    def __init__(self, cache, exchange, replay, q_end, has_edns, cap, immediate):
+        self._cache = cache
+        self._exchange = exchange
+        self._replay = replay
+        self._q_end = q_end
+        self._has_edns = has_edns
+        self._cap = cap
+        end, name, qtype, qclass = _questions_end(replay)
+        self._name, self._qtype, self._qclass = name, qtype, qclass
+        self._rd = replay[2] & 0x01
+        self._reusable = (qclass == _CLASS_IN and qtype in (_TYPE_A, _TYPE_AAAA))
+        self._event = threading.Event()
+        self._cancelled = False
+        self._cancelled_result = False  # result() should raise
+        self._value = None
+        if immediate is not None:
+            # A local hit: settled before the object is returned.
+            self._value = immediate
+            self._event.set()
+
+    def result(self, timeout=None):
+        """Wait at most ``timeout`` for this caller's response.
+
+        A local timeout does not withdraw the request.  Raises
+        CancelledError if this caller cancelled first.
+        """
+        if timeout is not None and timeout < 0:
+            timeout = 0
+        if not self._event.wait(timeout):
+            raise FutureTimeoutError()
+        if self._cancelled_result:
+            raise CancelledError()
+        value = self._value
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def done(self):
+        return self._event.is_set()
+
+    def cancelled(self):
+        return self._cancelled
+
+    def cancel(self):
+        """Withdraw this caller only; True if it was still undelivered."""
+        cache = self._cache
+        with cache._cond:
+            if self._cancelled or self._event.is_set():
+                return False
+            self._cancelled = True
+            self._cancelled_result = True
+            self._event.set()
+            cache._waiters -= 1
+            exchange = self._exchange
+            if exchange is not None:
+                exchange.cancelled += 1
+                if exchange.cancelled == len(exchange.requests):
+                    if exchange.state == "pending":
+                        cache._drop_pending(exchange)
+                        cache._pump()
+                    # A started exchange keeps its slot until sockets close.
+            cache._cond.notify_all()
+            cache._wake_close()
+            return True
+
+    # -- internal, caller holds the lock -------------------------------
+
+    def _answer(self, msg):
+        if not self._cancelled:
+            self._value = msg
+            self._event.set()
+
+    def _abort(self, exc):
+        if not self._cancelled:
+            self._value = exc
+            self._event.set()
+
+    def _deliver(self, stored, stored_at):
+        """Rewrite one shared stored response for this caller's replay."""
+        if self._cancelled:
+            return
+        try:
+            msg = self._cache._deliver(stored, stored_at, self._replay, self._q_end,
+                                       self._has_edns, self._cap, self._cache.clock())
+        except BaseException as exc:  # never wedge a waiting caller
+            self._value = exc
+        else:
+            self._value = msg
+        self._event.set()
+
+    def _local_answer(self, now):
+        """This caller's answer from the cache under its exchange's rule."""
+        rule = self._exchange.rule
+        msg, _ = self._cache._local_answer(
+            self._name, self._qtype, self._qclass, self._rd, self._reusable,
+            self._replay, self._q_end, self._has_edns, self._cap, now, rule)
+        if msg is None:
+            raise ValueError("queued request could not be answered locally")
+        return msg, None
+
+
+class _Drain:
+    """Credential completing when a switch's retired exchanges finish.
+
+    Tracks the rules retired by identity (suffix + address + generation)
+    so an unrelated live rule that merely shares an address is not part
+    of it.  ``_seal()`` fixes membership; ``_finish()`` is idempotent for
+    safety.  ``result()`` may be waited on from several threads at once.
+    """
+
+    def __init__(self, owner):
+        self._owner = owner
+        self._remaining = 0
+        self._sealed = False
+        self._event = threading.Event()
+        self._event.set()
+
+    def _attach(self):
+        self._remaining += 1
+        self._event.clear()
+
+    def _seal(self):
+        self._sealed = True
+        if self._remaining == 0:
+            self._event.set()
+
+    def _finish(self):
+        if self._remaining:
+            self._remaining -= 1
+        if self._remaining == 0:
+            self._event.set()
+
+    def done(self):
+        return self._remaining == 0 and self._sealed
+
+    def result(self, timeout=None):
+        """Wait for drain completion; TimeoutError if ``timeout`` elapses."""
+        if not self.done():
+            if timeout is None:
+                self._event.wait()
+            elif not self._event.wait(max(0, timeout)):
+                raise FutureTimeoutError()
+        if not self.done():
+            raise FutureTimeoutError()
