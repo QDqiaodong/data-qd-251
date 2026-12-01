@@ -96,3 +96,56 @@ cache.resolve(query(4, b"edge.example", AAAA))      # 直接查终点：AAAA 58�
 Python 3.9+，仅标准库，不访问公网：`python3 -m unittest discover -s tests -v`。
 
 托管模式另有端到端验收 `tests/test_dns_cache_managed.py`（回环 UDP/TCP、Event 同步、无 sleep）：覆盖合并交付、排队/忙碌/撤销、1–16 与 0–64 边界、最长后缀与标签边界、退役规则的事实隔离、排空凭据在旧 TCP 完成/失败前后的行为、`close()` 收尾，以及"别名回填让排队终点本地完成、随后把终点划给更具体规则仍各自出网"。
+
+## 内部 DNS 区的权威辅助（SecondaryZone）
+
+`SecondaryZone(origin, primary, *, clock=time.monotonic, timeout=2.0)` 在
+`dns_cache` 中为一个非根 IN 区维护本地权威镜像，`DNSCache(..., secondary=...)`
+通过可选关键字接入；普通模式（`resolve`）与托管模式（`submit`）的现有查询入口
+都适用。
+
+- **区同步**：`refresh()` 在 TCP 上发送单问题、不带 OPT 的 AXFR 查询，正确处理
+  两字节长度帧的分段读取。首帧必须回显 AXFR 问题，后续帧可省略问题；逐帧校验
+  事务 ID、标准权威完整响应（QR/AA、NOERROR）、Answer 非空且 Authority/Additional
+  为空。开头与结尾必须是区顶点同一条 IN SOA（按解码后的 owner、TTL、RDATA
+  比较），SOA 只允许出现在这两个位置；结束 SOA 必须是所在帧最后一条记录，读到
+  即完成，无需等待对端关闭。报文错误、提前 EOF、区内容冲突或超限抛
+  `ValueError`，网络异常原样传播。
+- **记录规则**：支持 SOA、NS、A、AAAA、CNAME、TXT；owner 必须是区顶点或其后代，
+  按不区分大小写的完整 ASCII 标签比较，最左标签可以是 `*`。TXT 为合法 DNS 字符串
+  序列且单条 RDATA 不超过 512 字节。同一 owner/type 的记录 TTL 一致；完全重复的
+  记录合并。CNAME owner 只能有一个目标且不能与其他类型共存；每个委派点只允许其
+  NS 以及 owner 恰好是该委派 NS 目标的 A/AAAA 胶水，委派点不能嵌套、不能是通配符。
+- **限额**：除闭合 SOA 外，每次传送最多 65536 条记录、去压缩后的完整 RR 长度合计
+  最多 8 MiB、全程最多 1024 帧，两项上限均在去重前计量。
+- **镜像与序号**：仅在完整传送并校验成功后才整体替换镜像，刷新期间旧镜像查询无需
+  等待。序号按 32 位序号处理：`(new-old) mod 2^32` 在 1..2^31-1 才更新；差为 0 时
+  只有等价区（忽略记录顺序、DNS 名大小写与合法压缩方式）才能重新确认有效期，
+  其它差值拒绝。失败不改镜像或时间，过期后仍保留最后成功的 serial 用于比较。
+  每次成功从完成时刻的 `clock()` 起算 SOA EXPIRE，边界到达即过期。
+- **应用查询**：先判断区所有权，再查转发缓存或取得上游名额，区顶点和完整标签后代
+  的 IN 问题由副本处理，区外或其他类别继续原路径。未同步、已过期或已关闭时返回无
+  记录的 SERVFAIL，内部名字不会被转发到普通上游。
+  - 委派点或其后代命中时返回 NOERROR 转介：AA 清零、Answer 为空、Authority 放该
+    委派点的 NS、Additional 只放该委派范围内所列 NS 目标已有的 A/AAAA 胶水；缺某
+    类地址不借用转发缓存或发新查询。直接问胶水 owner 也交付转介；区顶点 NS 仍是
+    权威肯定回答。
+  - 委派范围之外，精确存在的 owner 优先；仅因后代记录而存在的空非终端，问到没有
+    的类型返回 NODATA。名字不存在时只在最近存在祖先下试它的 `*` owner；通配匹配
+    成功按实际问题名回填 owner，通配 owner 缺该类型也是 NODATA；找不到对应通配
+    owner 才返回 NXDOMAIN。CNAME owner 对任意类型返回该 CNAME，不继续追查目标。
+  - 肯定、NODATA、NXDOMAIN 置 AA，SERVFAIL 清 AA；响应保留调用者事务 ID、原
+    question、RD 与原 EDNS 交付约定（无 OPT 即无 OPT），标记 QR 与 RA，不声称 AD。
+    NODATA/NXDOMAIN 的 Authority 附区顶点 SOA，对外 TTL 取 SOA TTL 与 MINIMUM 的
+    较小值；权威记录 TTL 不因镜像驻留而老化。按现有 UDP 上限以完整 RR 为单位截短、
+    修正各段计数并置 TC，剩余名字仍可解码。
+- **资源**：并发再次调用 `refresh()` 抛 `RuntimeError` 且不开第二条连接；`close()`
+  可在没有并行调用时由调用者释放实例资源，可重复调用，关闭后 `refresh()` 抛
+  `RuntimeError`。`DNSCache.close()` 只管理缓存自身。
+- **本地示例**：`python3 demo_secondary.py`（回环 AXFR 主、可控时钟，演示刷新、
+  通配/转介回答以及"失效副本返回 SERVFAIL 而非转发"与资源释放时机）。
+- **大区内存验收**：`python3 tests/acceptance_large_zone.py` 在独立进程运行 AXFR
+  主（fixture 内存不计入产品进程），产品进程从导入模块并创建空副本、空转发缓存后的
+  RSS 起，用 `resource.getrusage(RUSAGE_SELF).ru_maxrss` 测量两份各 65536 条记录、
+  各接近 8 MiB 的镜像先后生效及抽查后的峰值增量，要求不超过 40 MiB。
+

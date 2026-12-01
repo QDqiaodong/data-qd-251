@@ -17,20 +17,26 @@ name) -- so that later queries for the same terminal, reached directly
 or through any known alias, are answered locally while the underlying
 facts remain valid.  Anything else keeps the whole-response behaviour.
 """
+import gc
 import socket
 import struct
 import threading
 import time
+from array import array
 from collections import OrderedDict, deque, namedtuple
 from concurrent.futures import CancelledError, TimeoutError as FutureTimeoutError
 
 _TYPE_A = 1
+_TYPE_NS = 2
 _TYPE_CNAME = 5
 _TYPE_SOA = 6
+_TYPE_TXT = 16
 _TYPE_AAAA = 28
 _TYPE_OPT = 41
+_TYPE_AXFR = 252
 _CLASS_IN = 1
 _RCODE_NOERROR = 0
+_RCODE_SERVFAIL = 2
 _RCODE_NXDOMAIN = 3
 _OPT_VERSION_MASK = 0x00FF0000
 _MIN_UDP_PAYLOAD = 512
@@ -458,6 +464,1018 @@ def _soa_wire_size(soa):
     return len(_encode_name(owner)) + 10 + len(_encode_name(mname)) + len(_encode_name(rname)) + 20
 
 
+# ---------------------------------------------------------------------------
+# Secondary authoritative zone: full AXFR over TCP, locally mirrored.
+# ---------------------------------------------------------------------------
+
+_AXFR_MAX_RECORDS = 65536        # RRs per transfer excluding the closing SOA
+_AXFR_MAX_TOTAL_BYTES = 8 * 1024 * 1024  # decompressed RR length, same basis
+_AXFR_MAX_FRAMES = 1024
+_AXFR_TYPES = frozenset((_TYPE_SOA, _TYPE_NS, _TYPE_A, _TYPE_AAAA,
+                         _TYPE_CNAME, _TYPE_TXT))
+_SOA_FIELDS = 20                # serial/refresh/retry/expire/minimum
+_SERIAL_WRAP = 1 << 32
+_SERIAL_HALF = 1 << 31
+
+
+def _normalize_origin(origin):
+    """Validate a non-root ASCII DNS zone origin; return lowered labels."""
+    if isinstance(origin, bytes):
+        try:
+            origin = origin.decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("zone origin must be ASCII") from None
+    elif not isinstance(origin, str):
+        raise ValueError("zone origin must be a string")
+    if origin.endswith("."):
+        origin = origin[:-1]
+    if not origin:
+        raise ValueError("zone origin must not be the root")
+    labels = []
+    for label in origin.split("."):
+        if not label or len(label) > 63:
+            raise ValueError("invalid DNS origin label")
+        try:
+            raw = label.encode("ascii")
+        except UnicodeEncodeError:
+            raise ValueError("zone origin must be ASCII") from None
+        labels.append(raw.lower())
+    if sum(map(len, labels)) + len(labels) - 1 > 253:
+        raise ValueError("DNS origin too long")
+    return b".".join(labels)
+
+
+def _valid_zone_owner(owner, origin):
+    """Validate an AXFR owner against the zone; wildcard leftmost label."""
+    labels = owner.split(b".")
+    origin_labels = origin.split(b".")
+    if len(labels) < len(origin_labels) or labels[-len(origin_labels):] != origin_labels:
+        raise ValueError("AXFR owner outside the zone")
+    for index, label in enumerate(labels):
+        if not label or len(label) > 63:
+            raise ValueError("invalid DNS owner label")
+        if b"*" in label and not (index == 0 and label == b"*"):
+            raise ValueError("wildcard may only be a full leftmost label")
+
+
+def _name_rdata(packet, rr):
+    """Decode a single-name RDATA, re-encoded without compression."""
+    end, target = _name_end(packet, rr.rdata_start)
+    if end != rr.rdata_end:
+        raise ValueError("trailing bytes in name RDATA")
+    return _encode_name(target)
+
+
+def _soa_rdata_decode(packet, rr):
+    """Decode an SOA RDATA into uncompressed RDATA (names re-encoded)."""
+    pos, mname = _name_end(packet, rr.rdata_start)
+    pos, rname = _name_end(packet, pos)
+    if pos + _SOA_FIELDS != rr.rdata_end:
+        raise ValueError("malformed SOA RDATA")
+    return (_encode_name(mname) + _encode_name(rname)
+            + bytes(packet[pos:rr.rdata_end]))
+
+
+def _soa_numbers(rdata):
+    # (serial, refresh, retry, expire, minimum)
+    return struct.unpack_from("!IIIII", rdata, len(rdata) - _SOA_FIELDS)
+
+
+class _HashIndex:
+    """Open-addressing hash table mapping RR-wire hash -> RR index.
+
+    Parallel packed uint32 arrays (hashes and indices), grown at roughly a
+    90% load factor so a 65k-record transfer uses under 0.6 MiB instead of
+    the several MiB a Python set of hashed tuples costs.  Hash collisions
+    are resolved by comparing the actual stored wire RR.
+    """
+
+    __slots__ = ("hashes", "indices", "mask", "count", "capacity")
+
+    def __init__(self):
+        self.capacity = 1024
+        self.hashes = array("I", [0]) * self.capacity
+        self.indices = array("I", [0]) * self.capacity
+        self.mask = self.capacity - 1
+        self.count = 0
+
+    def _grow(self):
+        new_capacity = self.capacity * 2
+        new_hashes = array("I", [0]) * new_capacity
+        new_indices = array("I", [0]) * new_capacity
+        new_mask = new_capacity - 1
+        for slot, value in enumerate(self.hashes):
+            if value == 0:
+                continue
+            probe = value & new_mask
+            while new_hashes[probe]:
+                probe = (probe + 1) & new_mask
+            new_hashes[probe] = value
+            new_indices[probe] = self.indices[slot]
+        self.hashes = new_hashes
+        self.indices = new_indices
+        self.mask = new_mask
+        self.capacity = new_capacity
+
+    def lookup_or_insert(self, wire, blob, rr_start):
+        """Return ``(index, existed)`` for an uncompressed wire RR."""
+        wire_hash = hash(wire) & 0xFFFFFFFF or 1
+        if (self.count + 1) * 10 >= self.capacity * 9:
+            self._grow()
+        probe = wire_hash & self.mask
+        while True:
+            value = self.hashes[probe]
+            if value == 0:
+                index = self.count
+                self.count += 1
+                self.hashes[probe] = wire_hash
+                self.indices[probe] = index
+                return index, False
+            if value == wire_hash:
+                existing = self.indices[probe]
+                start = rr_start[existing]
+                end = SecondaryZone._rr_end_static(blob, rr_start, existing)
+                if bytes(blob[start:end]) == wire:
+                    return existing, True
+            probe = (probe + 1) & self.mask
+
+
+class _NameTable:
+    """Packed, sorted set of DNS names with no per-name Python object.
+
+    Each name is stored once as its uncompressed wire encoding (length-
+    prefixed labels plus the root byte) in one ``bytearray``; a sorted
+    uint32 array of offsets gives O(log n) membership and lookups.  Names
+    are returned as freshly decoded bytes only when a query needs them.
+    """
+
+    __slots__ = ("data", "offsets")
+
+    def __init__(self, data, offsets):
+        self.data = data
+        self.offsets = offsets
+
+    class _PackedSet:
+        """Open-addressing set of names kept entirely in packed storage."""
+
+        __slots__ = ("data", "slots", "mask", "count", "capacity")
+
+        def __init__(self):
+            self.capacity = 1024
+            self.data = bytearray()
+            self.slots = array("I", [0]) * self.capacity
+            self.mask = self.capacity - 1
+            self.count = 0
+
+        def _grow(self):
+            new_capacity = self.capacity * 2
+            new_slots = array("I", [0]) * new_capacity
+            new_mask = new_capacity - 1
+            for offset in self.slots:
+                if offset == 0:
+                    continue
+                _, name = _name_end(self.data, offset - 1)
+                probe = hash(name) & new_mask
+                while new_slots[probe]:
+                    probe = (probe + 1) & new_mask
+                new_slots[probe] = offset
+            self.slots = new_slots
+            self.mask = new_mask
+            self.capacity = new_capacity
+
+        def add(self, name):
+            """Insert a decoded name; no-op if already present."""
+            if (self.count + 1) * 10 >= self.capacity * 7:
+                self._grow()
+            probe = hash(name) & self.mask
+            encoded = _encode_name(name)
+            while True:
+                offset = self.slots[probe]
+                if offset == 0:
+                    new_offset = len(self.data) + 1  # +1 keeps 0 as "empty"
+                    self.data += encoded
+                    self.slots[probe] = new_offset
+                    self.count += 1
+                    return
+                _, existing = _name_end(self.data, offset - 1)
+                if existing == name:
+                    return
+                probe = (probe + 1) & self.mask
+
+        def name_for(self, slot_value):
+            _, name = _name_end(self.data, slot_value - 1)
+            return name
+
+    @classmethod
+    def from_packed(cls, packed):
+        # Order the occupied name offsets lexicographically by wire name.
+        # The packed set's own data buffer is reused verbatim as the table
+        # data (no second copy of every name); only the small offset array
+        # survives.  The temporary Python int list is dropped immediately.
+        offsets = [slot - 1 for slot in packed.slots if slot]
+        offsets.sort(key=lambda start: _name_end(packed.data, start)[1])
+        table = cls(packed.data, array("I", offsets))
+        offsets.clear()
+        del offsets
+        return table
+
+    def __len__(self):
+        return len(self.offsets)
+
+    def name_at(self, index):
+        start = self.offsets[index]
+        _, name = _name_end(self.data, start)
+        return name
+
+    def index_of(self, name):
+        """Binary search by decoded (lowered dot-joined) name."""
+        lo, hi = 0, len(self.offsets)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            current = self.name_at(mid)
+            if current < name:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def contains(self, name):
+        idx = self.index_of(name)
+        return idx < len(self.offsets) and self.name_at(idx) == name
+
+
+class _ZoneMirror:
+    """One validated zone image in fully packed storage.
+
+    RRs live uncompressed and back-to-back in ``blob`` with packed offset,
+    type and TTL arrays.  Owner names are interned once in a ``_NameTable``;
+    each group (name id, type) maps through sorted packed arrays to a
+    contiguous RR span.  Existence (including empty non-terminals) uses the
+    same name table, so the per-zone Python-object overhead is bounded to a
+    handful of arrays regardless of record count.  A refresh builds its full
+    candidate before one atomic swap, so queries in flight keep serving the
+    previous image to completion.
+    """
+
+    __slots__ = ("origin", "serial", "soa_ttl", "soa_rdata", "minimum",
+                 "expires_at", "blob", "rr_start", "rr_type", "rr_ttl",
+                 "names", "group_name", "group_type", "group_first",
+                 "group_last", "delegations", "glue")
+
+    def __init__(self, origin, soa_ttl, soa_rdata, expires_at, blob,
+                 rr_start, rr_type, rr_ttl, names, group_name, group_type,
+                 group_first, group_last, delegations, glue):
+        self.origin = origin
+        self.serial = _soa_numbers(soa_rdata)[0]
+        self.soa_ttl = soa_ttl
+        self.soa_rdata = soa_rdata
+        self.minimum = _soa_numbers(soa_rdata)[4]
+        self.expires_at = expires_at
+        self.blob = blob
+        self.rr_start = rr_start
+        self.rr_type = rr_type
+        self.rr_ttl = rr_ttl
+        self.names = names
+        # Parallel, sorted (name-id, type) group arrays.
+        self.group_name = group_name
+        self.group_type = group_type
+        self.group_first = group_first
+        self.group_last = group_last
+        self.delegations = delegations
+        self.glue = glue
+
+    def alive(self, now):
+        return now < self.expires_at
+
+    def owner_exists(self, name):
+        return self.names.contains(name)
+
+    def _group_pos(self, name, rtype):
+        """Index of the (name, rtype) group, or its insertion point."""
+        name_id = self.names.index_of(name)
+        lo, hi = 0, len(self.group_name)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if (self.group_name[mid], self.group_type[mid]) < (name_id, rtype):
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _group_span(self, name, rtype):
+        pos = self._group_pos(name, rtype)
+        if (pos < len(self.group_name)
+                and self.group_type[pos] == rtype
+                and self.names.name_at(self.group_name[pos]) == name):
+            return self.group_first[pos], self.group_last[pos]
+        return None
+
+    def delegation_for(self, name):
+        """Longest delegation point at or above ``name`` (label-wise)."""
+        for point in self.delegations:
+            if name == point or name.endswith(b"." + point):
+                return point
+        return None
+
+    def wildcard_for(self, name):
+        """The wildcard matching ``name`` from its nearest existing ancestor.
+
+        Find the closest existing ancestor of the absent name (its nearest
+        enclosing owner).  A wildcard directly below that ancestor matches
+        regardless of how many labels sit between, following the rule that
+        only the nearest existing ancestor's ``*`` child is tried.  If that
+        ancestor has no wildcard the name is NXDOMAIN.
+        """
+        labels = name.split(b".")
+        for cut in range(1, len(labels)):
+            ancestor = b".".join(labels[cut:])
+            if self.owner_exists(ancestor):
+                candidate = b"*." + ancestor
+                return candidate if self.owner_exists(candidate) else None
+        return None
+
+    def _rr_end(self, index):
+        start = self.rr_start[index]
+        name_end, _ = _name_end(self.blob, start)
+        rdlength = struct.unpack_from("!H", self.blob, name_end + 8)[0]
+        return name_end + 10 + rdlength
+
+    def rr_bytes(self, index, owner_override=None):
+        start = self.rr_start[index]
+        name_end, _ = _name_end(self.blob, start)
+        end = self._rr_end(index)
+        if owner_override is None:
+            return self.blob[start:end]
+        return _encode_name(owner_override) + self.blob[name_end:end]
+
+    def group_wire(self, owner, rtype, owner_override=None):
+        span = self._group_span(owner, rtype)
+        if span is None:
+            return b""
+        first, last = span
+        return b"".join(self.rr_bytes(i, owner_override)
+                        for i in range(first, last))
+
+    def respond(self, name, qtype):
+        """Return (kind, answers, authorities, additionals) wire sections."""
+        point = self.delegation_for(name)
+        if point is not None:
+            return self._referral(point)
+        if self.owner_exists(name):
+            if self._group_span(name, _TYPE_CNAME) is not None:
+                return ("positive", self.group_wire(name, _TYPE_CNAME), b"", b"")
+            span = self._group_span(name, qtype)
+            if span is not None:
+                first, last = span
+                return ("positive",
+                        b"".join(self.rr_bytes(i) for i in range(first, last)),
+                        b"", b"")
+            return ("nodata", b"", self._soa_rr(), b"")
+        wildcard = self.wildcard_for(name)
+        if wildcard is None:
+            return ("nxdomain", b"", self._soa_rr(), b"")
+        if self._group_span(wildcard, _TYPE_CNAME) is not None:
+            return ("positive",
+                    self.group_wire(wildcard, _TYPE_CNAME, name), b"", b"")
+        span = self._group_span(wildcard, qtype)
+        if span is not None:
+            first, last = span
+            return ("positive",
+                    b"".join(self.rr_bytes(i, name) for i in range(first, last)),
+                    b"", b"")
+        return ("nodata", b"", self._soa_rr(), b"")
+
+    def _referral(self, point):
+        authorities = self.group_wire(point, _TYPE_NS)
+        first, last = self._group_span(point, _TYPE_NS)
+        targets = []
+        for index in range(first, last):
+            pos = self.rr_start[index]
+            pos, _ = _name_end(self.blob, pos)
+            _, target = _name_end(self.blob, pos + 10)
+            targets.append(target)
+        glue_owners = self.glue.get(point, ())
+        additionals = bytearray()
+        for target in targets:
+            if target not in glue_owners:
+                continue
+            for rtype in (_TYPE_A, _TYPE_AAAA):
+                span = self._group_span(target, rtype)
+                if span is not None:
+                    g_first, g_last = span
+                    additionals += b"".join(
+                        self.rr_bytes(i) for i in range(g_first, g_last))
+        return ("referral", b"", authorities, bytes(additionals))
+
+    def _soa_rr(self):
+        return (_encode_name(self.origin)
+                + struct.pack("!HHIH", _TYPE_SOA, _CLASS_IN,
+                              min(self.soa_ttl, self.minimum), len(self.soa_rdata))
+                + self.soa_rdata)
+
+
+class SecondaryZone:
+    """AXFR secondary for one non-root IN class zone.
+
+    ``refresh()`` pulls the complete zone from the primary over TCP,
+    validates every frame and the zone as a whole, and only then swaps the
+    served image.  In-zone questions never leave for the forwarding path:
+    an unsynced, expired or closed instance yields SERVFAIL.
+    """
+
+    def __init__(self, origin, primary, *, clock=time.monotonic, timeout=2.0):
+        self.origin = _normalize_origin(origin)
+        self.primary = _normalize_address(primary)
+        if not callable(clock):
+            raise ValueError("clock must be callable")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+                or timeout <= 0:
+            raise ValueError("timeout must be a positive number")
+        self.clock = clock
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._refreshing = False
+        self._closed = False
+        self._mirror = None
+        self._txid = 0x4241  # first refresh therefore uses 0x4242
+
+    def _next_txid(self):
+        self._txid = (self._txid + 1) & 0xFFFF
+        return self._txid
+
+    @property
+    def serial(self):
+        """Serial of the last successfully loaded image, even if expired."""
+        mirror = self._mirror
+        return None if mirror is None else mirror.serial
+
+    def close(self):
+        """Release instance resources; idempotent, never opens connections."""
+        with self._lock:
+            self._closed = True
+            self._mirror = None
+
+    def refresh(self):
+        """Run one full AXFR; return the serial that is now in effect."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("secondary zone is closed")
+            if self._refreshing:
+                raise RuntimeError("refresh already in progress")
+            self._refreshing = True
+        try:
+            return self._do_refresh()
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    # -- transfer -------------------------------------------------------
+
+    def _do_refresh(self):
+        txid = self._next_txid()
+        question = (_encode_name(self.origin)
+                    + struct.pack("!HH", _TYPE_AXFR, _CLASS_IN))
+        request = struct.pack("!HHHHHH", txid, 0x0000, 1, 0, 0, 0) + question
+
+        # Compact candidate state.  Every distinct RR's full uncompressed
+        # wire bytes live once in ``blob``; the packed arrays carry type,
+        # TTL and offset (owners are decoded from the blob on demand).
+        # Exact duplicates merge through an open-addressing hash table held
+        # in packed arrays rather than a Python set, so no per-RR tuple,
+        # set entry or owner dictionary is retained.  Raw counters enforce
+        # limits before dedup.
+        blob = bytearray()
+        rr_type = array("B")
+        rr_ttl = array("I")
+        rr_start = array("I")
+        dedup = _HashIndex()
+        raw_count = 0
+        raw_bytes = 0
+        frame_count = 0
+        opening = None
+        closing_seen = False
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self.timeout)
+            sock.connect(self.primary)
+            sock.sendall(struct.pack("!H", len(request)) + request)
+            while not closing_seen:
+                frame = self._read_frame(sock)
+                frame_count += 1
+                if frame_count > _AXFR_MAX_FRAMES:
+                    raise ValueError("AXFR exceeds 1024 frames")
+                closing_seen, raw_count, raw_bytes, opening = self._ingest_frame(
+                    frame, txid, question, rr_type, rr_ttl, rr_start,
+                    dedup, blob, raw_count, raw_bytes, opening)
+                if raw_count > _AXFR_MAX_RECORDS:
+                    raise ValueError("AXFR exceeds 65536 records")
+                if raw_bytes > _AXFR_MAX_TOTAL_BYTES:
+                    raise ValueError("AXFR exceeds 8 MiB of record data")
+        if opening is None:
+            raise ValueError("AXFR ended without a leading apex SOA")
+        record_count = len(rr_start)
+        # Ingestion's growing bytearray/arrays left freed heap pages
+        # resident; reclaim them before the mirror build adds more.
+        gc.collect()
+        self._release_free_heap()
+        delegations, glue = self._validate_zone(
+            record_count, rr_type, rr_ttl, blob, rr_start)
+        soa_ttl, soa_rdata = opening
+        expire = _soa_numbers(soa_rdata)[3]
+        old = self._mirror
+        if old is not None:
+            new_serial = _soa_numbers(soa_rdata)[0]
+            diff = (new_serial - old.serial) % _SERIAL_WRAP
+            if diff == 0:
+                if not self._equivalent(
+                        old, record_count, rr_type, rr_ttl, blob, rr_start):
+                    raise ValueError("same serial with different zone content")
+            elif not 1 <= diff <= _SERIAL_HALF - 1:
+                raise ValueError("serial %d does not supersede %d"
+                                 % (new_serial, old.serial))
+        mirror = self._build_mirror(
+            soa_ttl, soa_rdata, expire, blob, rr_type, rr_ttl,
+            rr_start, record_count, delegations, glue)
+        # The hash table is candidate-only; free it before the swap so the
+        # peak never carries it alongside both mirrors.
+        del dedup
+        # Repeated candidate reallocations leave freed glibc heap pages
+        # resident; return them so the peak RSS reflects retained mirrors.
+        self._release_free_heap()
+        with self._lock:
+            self._mirror = mirror
+        return mirror.serial
+
+    @staticmethod
+    def _read_frame(sock):
+        header = bytearray()
+        while len(header) < 2:
+            chunk = sock.recv(2 - len(header))
+            if not chunk:
+                raise ValueError("premature EOF reading AXFR frame length")
+            header += chunk
+        (length,) = struct.unpack("!H", header)
+        if length == 0:
+            raise ValueError("zero-length AXFR frame")
+        frame = bytearray()
+        while len(frame) < length:
+            chunk = sock.recv(length - len(frame))
+            if not chunk:
+                raise ValueError("premature EOF reading AXFR frame")
+            frame += chunk
+        return bytes(frame)
+
+    def _ingest_frame(self, frame, txid, question, rr_type, rr_ttl,
+                      rr_start, dedup, blob, raw_count, raw_bytes, opening):
+        if len(frame) < 12:
+            raise ValueError("truncated AXFR message header")
+        rid, flags, qd, an, ns_count, ar_count = struct.unpack_from("!HHHHHH", frame, 0)
+        if rid != txid:
+            raise ValueError("AXFR frame transaction ID mismatch")
+        if not flags & 0x8000:
+            raise ValueError("AXFR frame is not a response")
+        if flags & 0x7800:
+            raise ValueError("AXFR frame is not a standard query response")
+        if not flags & 0x0400:
+            raise ValueError("AXFR frame is not authoritative")
+        if flags & 0x04:
+            raise ValueError("AXFR frame must not be truncated")
+        if (flags & 0x000F) != _RCODE_NOERROR:
+            raise ValueError("AXFR frame RCODE is not NOERROR")
+        if ns_count or ar_count:
+            raise ValueError("AXFR frame must have empty Authority and "
+                             "Additional sections")
+        if qd not in (0, 1):
+            raise ValueError("AXFR frame must carry zero or one question")
+        pos = 12
+        if qd == 1:
+            q_end, qname, qtype, qclass = _questions_end(frame)
+            if (qname, qtype, qclass) != (self.origin, _TYPE_AXFR, _CLASS_IN):
+                raise ValueError("AXFR frame does not echo the AXFR question")
+            if frame[q_end - len(question):q_end] != question:
+                raise ValueError("AXFR frame question mismatch")
+            pos = q_end
+        elif opening is None:
+            raise ValueError("the first AXFR frame must echo the question")
+        if an == 0:
+            raise ValueError("AXFR answer section is empty")
+        for index in range(an):
+            end, record = _read_rr(frame, pos)
+            pos = end
+            if record.rclass != _CLASS_IN:
+                raise ValueError("only IN class records are supported")
+            if record.rtype not in _AXFR_TYPES:
+                raise ValueError("unsupported AXFR record type %d" % record.rtype)
+            if record.rtype == _TYPE_SOA:
+                rdata = _soa_rdata_decode(frame, record)
+                if record.owner != self.origin:
+                    raise ValueError("SOA owner must be the zone apex")
+                candidate = (record.ttl, rdata)
+                if opening is None:
+                    if index != 0 or rr_start:
+                        raise ValueError("the first AXFR record must be the apex SOA")
+                    opening = candidate
+                    self._store_rr(rr_type, rr_ttl, rr_start, dedup, blob,
+                                   record.owner, record.rtype, record.ttl, rdata)
+                    raw_count += 1
+                    raw_bytes += self._rr_length(record.owner, record)
+                    continue
+                if candidate != opening:
+                    raise ValueError("SOA may only open and close the transfer")
+                if index != an - 1:
+                    raise ValueError("closing SOA must be the last record in its frame")
+                if pos != len(frame):
+                    raise ValueError("trailing AXFR frame bytes")
+                # The closing SOA ends the transfer and is not counted in
+                # the record/byte budgets.
+                return True, raw_count, raw_bytes, opening
+            if opening is None:
+                raise ValueError("the first AXFR record must be the apex SOA")
+            owner = record.owner
+            _valid_zone_owner(owner, self.origin)
+            if record.rtype in (_TYPE_NS, _TYPE_CNAME):
+                rdata = _name_rdata(frame, record)
+            elif record.rtype == _TYPE_TXT:
+                rdata = self._txt_rdata(frame, record)
+            else:
+                rdata = bytes(frame[record.rdata_start:record.rdata_end])
+            self._check_rdata_shape(record.rtype, rdata)
+            self._store_rr(rr_type, rr_ttl, rr_start, dedup, blob,
+                           owner, record.rtype, record.ttl, rdata)
+            raw_count += 1
+            raw_bytes += self._rr_length(owner, record)
+        if pos != len(frame):
+            raise ValueError("trailing AXFR frame bytes")
+        return False, raw_count, raw_bytes, opening
+
+    @staticmethod
+    def _rr_length(owner, rr):
+        """Full decompressed RR length: uncompressed owner + fixed + RDATA."""
+        return len(_encode_name(owner)) + 10 + (rr.rdata_end - rr.rdata_start)
+
+    @staticmethod
+    def _txt_rdata(packet, rr):
+        rdata = bytes(packet[rr.rdata_start:rr.rdata_end])
+        if not rdata:
+            raise ValueError("TXT RDATA must contain character strings")
+        pos = 0
+        while pos < len(rdata):
+            length = rdata[pos]
+            pos += 1
+            if pos + length > len(rdata):
+                raise ValueError("truncated TXT character string")
+            pos += length
+        if pos != len(rdata) or len(rdata) > 512:
+            raise ValueError("malformed TXT RDATA")
+        return rdata
+
+    @staticmethod
+    def _store_rr(rr_type, rr_ttl, rr_start, dedup, blob,
+                  owner, rtype, ttl, rdata):
+        # Deduplicate on the fully decoded, uncompressed wire RR.  The hash
+        # table retains one uint32 slot per distinct RR rather than a Python
+        # set of tuples; collisions are resolved against stored wire bytes.
+        wire = (_encode_name(owner)
+                + struct.pack("!HHIH", rtype, _CLASS_IN, ttl, len(rdata))
+                + rdata)
+        index, existed = dedup.lookup_or_insert(wire, blob, rr_start)
+        if existed:
+            return None
+        rr_start.append(len(blob))
+        rr_type.append(rtype)
+        rr_ttl.append(ttl)
+        blob += wire
+        return index
+
+    @staticmethod
+    def _rr_end_static(blob, rr_start, index):
+        start = rr_start[index]
+        name_end, _ = _name_end(blob, start)
+        rdlength = struct.unpack_from("!H", blob, name_end + 8)[0]
+        return name_end + 10 + rdlength
+
+    @staticmethod
+    def _check_rdata_shape(rtype, rdata):
+        if rtype == _TYPE_A and len(rdata) != 4:
+            raise ValueError("A RDATA must be 4 bytes")
+        elif rtype == _TYPE_AAAA and len(rdata) != 16:
+            raise ValueError("AAAA RDATA must be 16 bytes")
+        elif rtype in (_TYPE_NS, _TYPE_CNAME):
+            end, name = _name_end(rdata, 0)
+            if end != len(rdata) or not name:
+                raise ValueError("malformed name RDATA")
+        elif rtype == _TYPE_SOA:
+            _soa_numbers(rdata)
+
+    def _iter_rr(self, count, rr_type, rr_ttl, blob, rr_start):
+        """Yield (owner, rtype, ttl, rdata) decoding each candidate RR."""
+        for index in range(count):
+            start = rr_start[index]
+            _, parsed = _read_rr(blob, start)
+            yield (parsed.owner, rr_type[index], rr_ttl[index],
+                   bytes(blob[parsed.rdata_start:parsed.rdata_end]))
+
+    def _validate_zone(self, count, rr_type, rr_ttl, blob, rr_start):
+        """Whole-zone semantic rules; raise ValueError on any conflict."""
+        types_by_owner = {}
+        ttl_by_group = {}
+        cname_targets = {}
+        soa_count = 0
+        for owner, rtype, ttl, rdata in self._iter_rr(
+                count, rr_type, rr_ttl, blob, rr_start):
+            if rtype == _TYPE_SOA:
+                soa_count += 1
+                if owner != self.origin:
+                    raise ValueError("SOA owner must be the zone apex")
+            types_by_owner.setdefault(owner, set()).add(rtype)
+            key = (owner, rtype)
+            if key in ttl_by_group and ttl_by_group[key] != ttl:
+                raise ValueError("inconsistent TTL within owner/type group")
+            ttl_by_group[key] = ttl
+            if rtype == _TYPE_CNAME:
+                if key in cname_targets and cname_targets[key] != rdata:
+                    raise ValueError("CNAME owner has multiple targets")
+                cname_targets[key] = rdata
+        if soa_count != 1:
+            raise ValueError("the apex SOA must appear once inside the transfer")
+        if (self.origin, _TYPE_NS) not in ttl_by_group:
+            raise ValueError("zone apex must have an NS record")
+        for owner, present in types_by_owner.items():
+            if _TYPE_CNAME in present and len(present) > 1:
+                raise ValueError("CNAME owner cannot coexist with other types")
+        delegations = sorted(
+            (owner for owner, present in types_by_owner.items()
+             if _TYPE_NS in present and owner != self.origin),
+            key=lambda name: (-name.count(b"."), name))
+        for index, point in enumerate(delegations):
+            if point.split(b".")[0] == b"*":
+                raise ValueError("a delegation point cannot be a wildcard owner")
+            for other in delegations[index + 1:]:
+                if other == point or other.endswith(b"." + point) \
+                        or point.endswith(b"." + other):
+                    raise ValueError("delegation points cannot be nested")
+        ns_targets = {}
+        for owner, rtype, _, rdata in self._iter_rr(
+                count, rr_type, rr_ttl, blob, rr_start):
+            if rtype == _TYPE_NS and owner != self.origin:
+                _, target = _name_end(rdata, 0)
+                ns_targets.setdefault(owner, set()).add(target)
+        glue = self._validate_glue(
+            count, rr_type, rr_ttl, blob, rr_start, delegations, ns_targets)
+        return delegations, glue
+
+    def _validate_glue(self, count, rr_type, rr_ttl, blob, rr_start,
+                       delegations, ns_targets):
+        glue = {point: set() for point in delegations}
+        if not delegations:
+            return glue
+        for owner, rtype, _, _ in self._iter_rr(
+                count, rr_type, rr_ttl, blob, rr_start):
+            if owner == self.origin or rtype == _TYPE_SOA:
+                continue
+            point = next((p for p in delegations
+                          if owner == p or owner.endswith(b"." + p)), None)
+            if point is None:
+                continue
+            if owner == point:
+                if rtype != _TYPE_NS:
+                    raise ValueError("delegation point may only hold NS records")
+                continue
+            # Only A/AAAA whose owner is exactly an NS target name are glue.
+            if rtype not in (_TYPE_A, _TYPE_AAAA):
+                raise ValueError("records below a delegation point can only be glue")
+            if owner not in ns_targets.get(point, set()):
+                raise ValueError("glue owner must be a target of the delegation NS")
+            glue[point].add(owner)
+        return glue
+
+    def _build_mirror(self, soa_ttl, soa_rdata, expire, blob, rr_type,
+                      rr_ttl, rr_start, count, delegations, glue):
+        # Build the packed name table (including in-zone empty
+        # non-terminals) via a packed open-addressing set, avoiding a
+        # large Python set of per-owner bytes objects.
+        origin_labels = self.origin.split(b".")
+        packed = _NameTable._PackedSet()
+        for index in range(count):
+            start = rr_start[index]
+            _, parsed = _read_rr(blob, start)
+            packed.add(parsed.owner)
+        # Snapshot the distinct owners before adding empty non-terminals, so
+        # the ENT loop never re-walks names it itself inserts.
+        initial = [packed.name_for(slot) for slot in packed.slots if slot]
+        for name in initial:
+            labels = name.split(b".")
+            for cut in range(1, len(labels) - len(origin_labels) + 1):
+                packed.add(b".".join(labels[cut:]))
+        names = _NameTable.from_packed(packed)
+        del packed, initial
+        # The packed-set build and its name sort churned the heap with many
+        # short-lived objects; return those pages before the group/span
+        # arrays (which survive into the mirror) are allocated.
+        gc.collect()
+        self._release_free_heap()
+        owner_ids = array("I", [0]) * count
+        for index in range(count):
+            start = rr_start[index]
+            _, parsed = _read_rr(blob, start)
+            owner_ids[index] = names.index_of(parsed.owner)
+        # The owner-id scan is a second pass over every RR that allocates
+        # short-lived name bytes; reclaim before the radix working set.
+        gc.collect()
+        self._release_free_heap()
+
+        # Apply the radix permutation to each packed array via cycle
+        # following, so only the index permutation (not four full saved
+        # copies) is the extra working set.
+        indices = self._radix_order(count, owner_ids, rr_type)
+        self._apply_permutation(indices, rr_start, rr_type, rr_ttl, owner_ids)
+        del indices
+        gc.collect()
+        self._release_free_heap()
+
+        group_name = array("I")
+        group_type = array("B")
+        group_first = array("I")
+        group_last = array("I")
+        run_start = 0
+        for position in range(count):
+            key = (owner_ids[position], rr_type[position])
+            last_in_run = (
+                position + 1 == count
+                or (owner_ids[position + 1], rr_type[position + 1]) != key)
+            if last_in_run:
+                group_name.append(key[0])
+                group_type.append(key[1])
+                group_first.append(run_start)
+                group_last.append(position + 1)
+                run_start = position + 1
+        ordered_delegations = sorted(
+            delegations, key=lambda name: (-name.count(b"."), name))
+        glue_frozen = {point: frozenset(names_) for point, names_ in glue.items()}
+        # Trim the bytearray's growth overcapacity in place (no extra full
+        # copy); after the group reorder every RR lies within [0, max_end).
+        last_end = 0
+        for index in range(count):
+            end = self._rr_end_static(blob, rr_start, index)
+            if end > last_end:
+                last_end = end
+        del blob[last_end:]
+        return _ZoneMirror(
+            self.origin, soa_ttl, soa_rdata, self.clock() + expire, blob,
+            rr_start, rr_type, rr_ttl, names, group_name, group_type,
+            group_first, group_last, ordered_delegations, glue_frozen)
+
+    def _equivalent(self, mirror, count, rr_type, rr_ttl, blob, rr_start):
+        """Compare images ignoring order, name case and compression choices."""
+        expected = set()
+        for owner, rtype, ttl, rdata in self._iter_rr(
+                count, rr_type, rr_ttl, blob, rr_start):
+            expected.add((owner, rtype, ttl, rdata))
+        actual = set()
+        for index in range(len(mirror.rr_start)):
+            start = mirror.rr_start[index]
+            end = mirror._rr_end(index)
+            _, rr = _read_rr(mirror.blob, start)
+            actual.add((rr.owner, rr.rtype, rr.ttl,
+                        bytes(mirror.blob[rr.rdata_start:rr.rdata_end])))
+        return actual == expected
+
+    # -- application queries -------------------------------------------
+
+    @staticmethod
+    def _apply_permutation(indices, rr_start, rr_type, rr_ttl, owner_ids):
+        """Reorder all four RR arrays in place to follow ``indices``.
+
+        Standard in-place permutation by cycle rotation: each unvisited
+        position is the start of a cycle, whose values are rotated using a
+        single set of temps.  ``indices`` is consumed and ends as identity.
+        """
+        count = len(indices)
+        for start in range(count):
+            target = indices[start]
+            if target == start:
+                continue
+            save_start = rr_start[start]
+            save_type = rr_type[start]
+            save_ttl = rr_ttl[start]
+            save_owner = owner_ids[start]
+            current = start
+            while indices[current] != start:
+                nxt = indices[current]
+                rr_start[current] = rr_start[nxt]
+                rr_type[current] = rr_type[nxt]
+                rr_ttl[current] = rr_ttl[nxt]
+                owner_ids[current] = owner_ids[nxt]
+                indices[current] = current
+                current = nxt
+            rr_start[current] = save_start
+            rr_type[current] = save_type
+            rr_ttl[current] = save_ttl
+            owner_ids[current] = save_owner
+            indices[current] = current
+
+    @staticmethod
+    def _radix_order(count, owner_ids, rr_type):
+        """Stable packed radix sort returning RR indices ordered by
+        (name id, type).  Byte passes alternate between two fixed index
+        buffers and key each position through the RR its stored index names.
+        """
+        buffers = (array("I", range(count)), array("I", [0]) * count)
+        src = 0
+        counts = array("I", [0]) * 256
+
+        def pass_byte(values, shift):
+            nonlocal src
+            dst = 1 - src
+            for slot in range(256):
+                counts[slot] = 0
+            for position in range(count):
+                rr_index = buffers[src][position]
+                counts[(values[rr_index] >> shift) & 0xFF] += 1
+            total = 0
+            for slot in range(256):
+                c = counts[slot]
+                counts[slot] = total
+                total += c
+            for position in range(count):
+                rr_index = buffers[src][position]
+                bucket = (values[rr_index] >> shift) & 0xFF
+                buffers[dst][counts[bucket]] = rr_index
+                counts[bucket] += 1
+            src = dst
+
+        # Least-significant key first so the final (name-id) pass dominates:
+        # one byte pass on the type, then four on the 32-bit name id.
+        pass_byte(rr_type, 0)
+        for shift in (0, 8, 16, 24):
+            pass_byte(owner_ids, shift)
+        return buffers[src]
+
+    @staticmethod
+    def _release_free_heap():
+        """Best-effort glibc heap trim; harmless on platforms without it."""
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+
+    def covers(self, name, qclass):
+        if qclass != _CLASS_IN:
+            return False
+        return name == self.origin or name.endswith(b"." + self.origin)
+
+    def answer(self, query, q_end, name, qtype, qclass, has_edns, cap):
+        """Synthesize a wire response for an in-zone question."""
+        with self._lock:
+            if self._closed:
+                return self._servfail(query, q_end, has_edns, cap)
+            mirror = self._mirror
+            if mirror is None or not mirror.alive(self.clock()):
+                return self._servfail(query, q_end, has_edns, cap)
+            kind, answers, authorities, additionals = mirror.respond(name, qtype)
+        return self._build(query, q_end, kind, answers, authorities,
+                           additionals, has_edns, cap)
+
+    def _build(self, query, q_end, kind, answers, authorities, additionals,
+               has_edns, cap):
+        aa = kind in ("positive", "nodata", "nxdomain")
+        rcode = _RCODE_NXDOMAIN if kind == "nxdomain" else _RCODE_NOERROR
+        flags = 0x8000 | 0x0080 | (0x0400 if aa else 0) | ((query[2] & 0x01) << 8) | rcode
+        an = self._count_rrs(answers)
+        ns = self._count_rrs(authorities)
+        ar = self._count_rrs(additionals) + (1 if has_edns else 0)
+        msg = bytearray(query[:2])
+        msg += struct.pack("!HHHHH", flags, 1, an, ns, ar)
+        msg += query[12:q_end]
+        msg += answers + authorities + additionals
+        if has_edns:
+            msg += b"\x00" + struct.pack("!HHIH", _TYPE_OPT, cap, 0, 0)
+        if len(msg) > cap:
+            return _truncate_message(msg, cap, q_end, has_edns)
+        return bytes(msg)
+
+    @staticmethod
+    def _count_rrs(blob):
+        count = 0
+        pos = 0
+        while pos < len(blob):
+            pos, _ = _read_rr(blob, pos)
+            count += 1
+        return count
+
+    def _servfail(self, query, q_end, has_edns, cap):
+        ar = 1 if has_edns else 0
+        flags = 0x8000 | 0x0080 | ((query[2] & 0x01) << 8) | _RCODE_SERVFAIL
+        msg = bytearray(query[:2])
+        msg += struct.pack("!HHHHH", flags, 1, 0, 0, ar)
+        msg += query[12:q_end]
+        if has_edns:
+            msg += b"\x00" + struct.pack("!HHIH", _TYPE_OPT, cap, 0, 0)
+        return bytes(msg)
+
+
 class DNSCache:
     """Forwarding DNS cache for one IPv4 upstream and single-question queries.
 
@@ -492,9 +1510,12 @@ class DNSCache:
     MAX_TOTAL_BYTES = 64 * 1024
 
     def __init__(self, upstream, *, capacity=16, clock=time.monotonic, timeout=2.0,
-                 max_active=None, max_pending=16):
+                 max_active=None, max_pending=16, secondary=None):
         if capacity < 1:
             raise ValueError("capacity must be positive")
+        if secondary is not None and not isinstance(secondary, SecondaryZone):
+            raise ValueError("secondary must be a SecondaryZone instance")
+        self.secondary = secondary
         self.upstream, self.capacity, self.clock, self.timeout = upstream, capacity, clock, timeout
         self._entries = OrderedDict()
         self._bytes = 0
@@ -572,6 +1593,21 @@ class DNSCache:
     def _route_addr(self, rule):
         return rule[1]
 
+    def _secondary_answer(self, q_end, name, qtype, qclass, udp_size, query):
+        """Answer an in-zone question from the attached SecondaryZone.
+
+        Zone ownership is decided before any forwarding-cache lookup or
+        upstream slot: an unsynced, expired or closed secondary yields a
+        record-less SERVFAIL rather than leaking the name to an upstream.
+        Returns None for names the zone does not own.
+        """
+        secondary = self.secondary
+        if secondary is None or not secondary.covers(name, qclass):
+            return None
+        has_edns = udp_size is not None
+        cap = udp_size if has_edns else _MIN_UDP_PAYLOAD
+        return secondary.answer(query, q_end, name, qtype, qclass, has_edns, cap)
+
     def resolve(self, query):
         if self._managed:
             return self.submit(query).result(timeout=None)
@@ -581,6 +1617,9 @@ class DNSCache:
         q_end, name, qtype, qclass, udp_size = _validate_query(query)
         if query[2] & 0x80 or query[2] & 0x78:
             raise ValueError("only standard DNS queries are supported")
+        local = self._secondary_answer(q_end, name, qtype, qclass, udp_size, query)
+        if local is not None:
+            return local
         has_edns = udp_size is not None
         cap = udp_size if has_edns else _MIN_UDP_PAYLOAD
         rd = query[2] & 0x01
@@ -899,6 +1938,11 @@ class DNSCache:
         replay = bytes(query)
         has_edns = udp_size is not None
         cap = udp_size if has_edns else _MIN_UDP_PAYLOAD
+        # The secondary owns these names: answer locally at once, without
+        # taking an exchange, queue or caller slot.
+        local = self._secondary_answer(q_end, name, qtype, qclass, udp_size, replay)
+        if local is not None:
+            return DNSRequest(self, None, replay, q_end, has_edns, cap, local)
         rd = query[2] & 0x01
         reusable = qclass == _CLASS_IN and qtype in (_TYPE_A, _TYPE_AAAA)
         with self._cond:
