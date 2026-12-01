@@ -484,6 +484,15 @@ _IXFR_MAX_HISTORY_BYTES = 512 * 1024
 _TRANSFER_MAX_MESSAGE = 16 * 1024
 _MAX_TRANSFER_STREAMS = 2
 
+# Inbound incremental refresh (SecondaryZone.refresh_incremental) budgets.
+_IXFR_INBOUND_MAX_STEPS = 4
+_IXFR_INBOUND_MAX_BYTES = 512 * 1024
+_IXFR_INBOUND_MAX_FRAMES = 1024
+# A mirror record stored in an overlay's rr_start with this bit set names an
+# inherited RR by its parent's flat index; without it the value is a direct
+# offset into the overlay's own small blob.
+_PARENT_INDEX_FLAG = 1 << 31
+
 
 def _normalize_origin(origin):
     """Validate a non-root ASCII DNS zone origin; return lowered labels."""
@@ -546,6 +555,11 @@ def _soa_rdata_decode(packet, rr):
 def _soa_numbers(rdata):
     # (serial, refresh, retry, expire, minimum)
     return struct.unpack_from("!IIIII", rdata, len(rdata) - _SOA_FIELDS)
+
+
+def _soa_rdata_equivalent(left_rdata, right_rdata):
+    """Compare decoded SOA RDATA (names already re-encoded uncompressed)."""
+    return left_rdata == right_rdata
 
 
 def _strict_question(packet):
@@ -614,13 +628,10 @@ def _wire_rr(owner, rtype, ttl, rdata):
 
 def _mirror_non_soa(mirror):
     """Yield decoded non-SOA (owner, type, TTL, RDATA) records."""
-    blob = mirror.blob
-    for index in range(len(mirror.rr_start)):
-        _, rr = _read_rr(blob, mirror.rr_start[index])
-        if rr.rtype == _TYPE_SOA:
+    for owner, rtype, ttl, rdata in mirror.iter_tuples():
+        if rtype == _TYPE_SOA:
             continue
-        yield (rr.owner, rr.rtype, rr.ttl,
-               bytes(blob[rr.rdata_start:rr.rdata_end]))
+        yield owner, rtype, ttl, rdata
 
 
 def _mirror_index(mirror):
@@ -629,16 +640,15 @@ def _mirror_index(mirror):
     Stored records already hold ``owner + type + class + TTL + RDLENGTH +
     RDATA`` uncompressed and lowercased, so two records are the same
     record iff those stored bytes are equal.  Returning a ``_HashIndex``
-    bound to the mirror's own ``blob``/``rr_start`` lets a caller test a
-    record from another image without materializing a Python set of every
-    RR (which would cost several MiB per 65k records).
+    bound to the mirror's own resolver lets a caller test a record from
+    another image without materializing a Python set of every RR (which
+    would cost several MiB per 65k records), and works for both flat and
+    parent-chained overlay images.
     """
     index = _HashIndex()
-    blob = mirror.blob
     for position in range(len(mirror.rr_start)):
-        start = mirror.rr_start[position]
-        index.lookup_or_insert(bytes(blob[start:mirror._rr_end(position)])[:],
-                               blob, mirror.rr_start)
+        index.lookup_or_insert(mirror.record_wire(position), None, None,
+                               read=mirror.record_wire)
     return index
 
 
@@ -706,13 +716,17 @@ class _TransferStream:
 class _TransferRequest:
     """A validated AXFR/IXFR request for ``SecondaryZone.open_transfer``."""
 
-    __slots__ = ("txid", "question", "qtype", "serial")
+    __slots__ = ("txid", "question", "qtype", "serial", "soa_rdata")
 
-    def __init__(self, txid, question, qtype, serial):
+    def __init__(self, txid, question, qtype, serial, soa_rdata=None):
         self.txid = txid
         self.question = question  # exact uncompressed question bytes
         self.qtype = qtype
         self.serial = serial      # IXFR requester's serial, None for AXFR
+        # Decoded, canonical (uncompressed names) apex SOA RDATA from an
+        # IXFR request's Authority section; None for AXFR.  Used only when
+        # the caller asks for strict baseline matching (match_base=True).
+        self.soa_rdata = soa_rdata
 
 
 def _parse_transfer_query(packet, origin):
@@ -745,22 +759,25 @@ def _parse_transfer_query(packet, origin):
         if q_end != len(packet):
             raise ValueError("trailing bytes in transfer query")
         serial = None
+        soa_rdata = None
     elif qtype == _TYPE_IXFR:
         if ns != 1:
             raise ValueError("IXFR query must carry exactly one SOA")
-        serial, end = _ixfr_request_serial(packet, q_end, origin)
+        serial, soa_rdata, end = _ixfr_request_serial(packet, q_end, origin)
         if end != len(packet):
             raise ValueError("trailing bytes in transfer query")
     else:
         raise ValueError("transfer query must be AXFR or IXFR")
-    return _TransferRequest(txid, bytes(packet[12:q_end]), qtype, serial)
+    return _TransferRequest(txid, bytes(packet[12:q_end]), qtype, serial,
+                            soa_rdata)
 
 
 def _ixfr_request_serial(packet, q_end, origin):
     """Decode the single complete apex IN SOA in an IXFR request.
 
-    Returns ``(serial, end)`` where ``end`` is the offset just past the
-    record; names inside the RDATA may be legitimately compressed.
+    Returns ``(serial, canonical_rdata, end)`` where ``end`` is the offset
+    just past the record; names inside the RDATA may be legitimately
+    compressed and are returned re-encoded without compression.
     """
     pos, owner = _name_end(packet, q_end)
     if owner != origin:
@@ -775,7 +792,7 @@ def _ixfr_request_serial(packet, q_end, origin):
         raise ValueError("truncated SOA RDATA")
     rr = _RR(owner, rtype, rclass, ttl, pos, pos + rdlength)
     rdata = _soa_rdata_decode(packet, rr)
-    return _soa_numbers(rdata)[0], pos + rdlength
+    return _soa_numbers(rdata)[0], rdata, pos + rdlength
 
 
 
@@ -817,8 +834,13 @@ class _HashIndex:
         self.mask = new_mask
         self.capacity = new_capacity
 
-    def lookup_or_insert(self, wire, blob, rr_start):
-        """Return ``(index, existed)`` for an uncompressed wire RR."""
+    def lookup_or_insert(self, wire, blob, rr_start, read=None, end=None):
+        """Return ``(index, existed)`` for an uncompressed wire RR.
+
+        With no ``read``/``end`` callables the table indexes a flat blob
+        (the AXFR path); the callables let an overlay mirror resolve
+        inherited records through its parent chain.
+        """
         wire_hash = hash(wire) & 0xFFFFFFFF or 1
         if (self.count + 1) * 10 >= self.capacity * 9:
             self._grow()
@@ -833,13 +855,13 @@ class _HashIndex:
                 return index, False
             if value == wire_hash:
                 existing = self.indices[probe]
-                start = rr_start[existing]
-                end = SecondaryZone._rr_end_static(blob, rr_start, existing)
-                if bytes(blob[start:end]) == wire:
+                stored = (wire_from_flat(blob, rr_start, existing)
+                          if read is None else read(existing))
+                if stored == wire:
                     return existing, True
             probe = (probe + 1) & self.mask
 
-    def lookup(self, wire, blob, rr_start):
+    def lookup(self, wire, blob, rr_start, read=None, end=None):
         """Return True when an uncompressed wire RR is already present."""
         wire_hash = hash(wire) & 0xFFFFFFFF or 1
         probe = wire_hash & self.mask
@@ -849,11 +871,18 @@ class _HashIndex:
                 return False
             if value == wire_hash:
                 existing = self.indices[probe]
-                start = rr_start[existing]
-                end = SecondaryZone._rr_end_static(blob, rr_start, existing)
-                if bytes(blob[start:end]) == wire:
+                stored = (wire_from_flat(blob, rr_start, existing)
+                          if read is None else read(existing))
+                if stored == wire:
                     return True
             probe = (probe + 1) & self.mask
+
+
+def wire_from_flat(blob, rr_start, index):
+    """Canonical uncompressed wire bytes of record ``index`` in a flat blob."""
+    start = rr_start[index]
+    end = SecondaryZone._rr_end_static(blob, rr_start, index)
+    return bytes(blob[start:end])
 
 
 class _NameTable:
@@ -971,16 +1000,27 @@ class _ZoneMirror:
     handful of arrays regardless of record count.  A refresh builds its full
     candidate before one atomic swap, so queries in flight keep serving the
     previous image to completion.
+
+    An image built by an incremental refresh is an overlay: ``parent`` links
+    the previous image and ``blob`` holds only newly added RRs.  An entry in
+    ``rr_start`` is either a direct offset into this overlay's own blob or,
+    when ``_PARENT_INDEX_FLAG`` is set, an inherited record named by its
+    parent's flat index.  Inherited record bytes are resolved through the
+    chain, so earlier images are shared instead of copied.  A flat (AXFR or
+    first-install) image has ``parent is None`` and every entry is an offset.
     """
 
     __slots__ = ("origin", "serial", "soa_ttl", "soa_rdata", "minimum",
                  "expires_at", "blob", "rr_start", "rr_type", "rr_ttl",
                  "names", "group_name", "group_type", "group_first",
-                 "group_last", "delegations", "glue")
+                 "group_last", "delegations", "glue", "parent",
+                 "local_names", "live_owner_ids", "local_id_base")
 
     def __init__(self, origin, soa_ttl, soa_rdata, expires_at, blob,
                  rr_start, rr_type, rr_ttl, names, group_name, group_type,
-                 group_first, group_last, delegations, glue):
+                 group_first, group_last, delegations, glue,
+                 parent=None, local_names=None, live_owner_ids=None,
+                 local_id_base=0):
         self.origin = origin
         self.serial = _soa_numbers(soa_rdata)[0]
         self.soa_ttl = soa_ttl
@@ -999,16 +1039,73 @@ class _ZoneMirror:
         self.group_last = group_last
         self.delegations = delegations
         self.glue = glue
+        # Overlay linkage; None marks a flat, self-contained image.
+        self.parent = parent
+        # A small _NameTable holding only owners introduced by this overlay
+        # (``names`` stays the inherited table); None for a flat image.
+        self.local_names = local_names
+        # Overlay only: name ids of owners that hold at least one group in
+        # this image.  Deleted inherited owners are absent here, so existence
+        # follows the surviving groups rather than the inherited name table;
+        # None marks a flat, self-contained image.
+        self.live_owner_ids = live_owner_ids
+        # First global id of this overlay's local_names (the parent chain's
+        # full id space); zero for flat images and unused there.
+        self.local_id_base = local_id_base
+
+    @property
+    def is_overlay(self):
+        return self.parent is not None
 
     def alive(self, now):
         return now < self.expires_at
 
     def owner_exists(self, name):
-        return self.names.contains(name)
+        if not self.is_overlay:
+            return self.names.contains(name)
+        # A flat ancestor (the chain root) answers from its own name table.
+        if self.live_owner_ids is None:
+            return self.names.contains(name)
+        try:
+            owner_id = self._name_id(name)
+        except KeyError:
+            return False
+        return owner_id in self.live_owner_ids
+
+    def _end_at(self, start):
+        """RR end for an offset into this image's own blob."""
+        name_end, _ = _name_end(self.blob, start)
+        rdlength = struct.unpack_from("!H", self.blob, name_end + 8)[0]
+        return name_end + 10 + rdlength
+
+    def record_wire(self, index):
+        """Canonical uncompressed wire bytes for logical record ``index``."""
+        entry = self.rr_start[index]
+        if not entry & _PARENT_INDEX_FLAG:
+            end = self._end_at(entry)
+            return bytes(self.blob[entry:end])
+        return self.parent.record_wire(entry & ~_PARENT_INDEX_FLAG)
+
+    def record_tuple(self, index):
+        """Decoded (owner, rtype, ttl, rdata) for logical record ``index``."""
+        wire = self.record_wire(index)
+        _, rr = _read_rr(wire, 0)
+        return (rr.owner, rr.rtype, rr.ttl,
+                bytes(wire[rr.rdata_start:rr.rdata_end]))
+
+    def iter_tuples(self):
+        for index in range(len(self.rr_start)):
+            yield self.record_tuple(index)
 
     def _group_pos(self, name, rtype):
         """Index of the (name, rtype) group, or its insertion point."""
-        name_id = self.names.index_of(name)
+        if self.is_overlay:
+            try:
+                name_id = self._name_id(name)
+            except KeyError:
+                return len(self.group_name)
+        else:
+            name_id = self.names.index_of(name)
         lo, hi = 0, len(self.group_name)
         while lo < hi:
             mid = (lo + hi) // 2
@@ -1018,11 +1115,48 @@ class _ZoneMirror:
                 hi = mid
         return lo
 
+    def _name_id(self, name):
+        """Stable global id for an owner across the parent/overlay tables."""
+        node = self
+        while node is not None:
+            idx = node.names.index_of(name)
+            if idx < len(node.names.offsets) \
+                    and node.names.name_at(idx) == name:
+                # Root-table ids are absolute and identical at every level.
+                return idx
+            if node.local_names is not None:
+                local_idx = node.local_names.index_of(name)
+                if local_idx < len(node.local_names.offsets) \
+                        and node.local_names.name_at(local_idx) == name:
+                    return node.local_id_base + local_idx
+            node = node.parent
+        raise KeyError(name)
+
+    def _name_for_id(self, name_id):
+        """Resolve a global owner id back to its lowered dot-joined name."""
+        node = self
+        while node is not None:
+            root_size = len(node.names.offsets)
+            if name_id < root_size:
+                return node.names.name_at(name_id)
+            if node.local_names is not None:
+                local_id = name_id - node.local_id_base
+                if 0 <= local_id < len(node.local_names.offsets):
+                    return node.local_names.name_at(local_id)
+            node = node.parent
+        raise KeyError(name_id)
+
+    def name_id_space_size(self):
+        """One past the largest owner id this image can resolve."""
+        if self.local_names is not None:
+            return self.local_id_base + len(self.local_names.offsets)
+        return len(self.names.offsets)
+
     def _group_span(self, name, rtype):
         pos = self._group_pos(name, rtype)
         if (pos < len(self.group_name)
                 and self.group_type[pos] == rtype
-                and self.names.name_at(self.group_name[pos]) == name):
+                and self._name_for_id(self.group_name[pos]) == name):
             return self.group_first[pos], self.group_last[pos]
         return None
 
@@ -1057,12 +1191,11 @@ class _ZoneMirror:
         return name_end + 10 + rdlength
 
     def rr_bytes(self, index, owner_override=None):
-        start = self.rr_start[index]
-        name_end, _ = _name_end(self.blob, start)
-        end = self._rr_end(index)
+        wire = self.record_wire(index)
         if owner_override is None:
-            return self.blob[start:end]
-        return _encode_name(owner_override) + self.blob[name_end:end]
+            return wire
+        name_end, _ = _name_end(wire, 0)
+        return _encode_name(owner_override) + wire[name_end:]
 
     def group_wire(self, owner, rtype, owner_override=None):
         span = self._group_span(owner, rtype)
@@ -1097,8 +1230,8 @@ class _ZoneMirror:
         if span is not None:
             first, last = span
             return ("positive",
-                    b"".join(self.rr_bytes(i, name) for i in range(first, last)),
-                    b"", b"")
+                        b"".join(self.rr_bytes(i, name) for i in range(first, last)),
+                        b"", b"")
         return ("nodata", b"", self._soa_rr(), b"")
 
     def _referral(self, point):
@@ -1106,9 +1239,9 @@ class _ZoneMirror:
         first, last = self._group_span(point, _TYPE_NS)
         targets = []
         for index in range(first, last):
-            pos = self.rr_start[index]
-            pos, _ = _name_end(self.blob, pos)
-            _, target = _name_end(self.blob, pos + 10)
+            wire = self.rr_bytes(index)
+            pos, _ = _name_end(wire, 0)
+            _, target = _name_end(wire, pos + 10)
             targets.append(target)
         glue_owners = self.glue.get(point, ())
         additionals = bytearray()
@@ -1128,6 +1261,591 @@ class _ZoneMirror:
                 + struct.pack("!HHIH", _TYPE_SOA, _CLASS_IN,
                               min(self.soa_ttl, self.minimum), len(self.soa_rdata))
                 + self.soa_rdata)
+
+
+class _IxfrAssembler:
+    """Stream-parse and validate one inbound IXFR transaction.
+
+    The parser is a small state machine over frame Answer RRs: the first
+    frame's SOA is either an equivalent confirmation (exactly one record)
+    or the target SOA that opens an update sequence.  Each update step is
+    ``old SOA -> zero/more deletes -> new SOA -> zero/more adds`` and the
+    whole sequence closes with a record equivalent to the target SOA,
+    which must be the last record of its frame.  Record identity is the
+    decoded, canonical uncompressed wire RR (owner, type, class, TTL and
+    RDATA), so name casing and legal compression never matter.
+
+    Presence is the immutable baseline hash index plus two small running
+    sets (records deleted and records added); neither ever holds the whole
+    zone, so a 65k-record baseline costs only the small delta structures.
+    Zone rules are re-checked incrementally over the owners a step touches.
+    Nothing is published until the whole transaction has validated, so any
+    failure leaves the served image, validity and history untouched.
+    """
+
+    _FIRST = 0
+    _WANT_OLD_SOA = 1
+    _DELETES = 2
+    _WANT_NEW_SOA = 3
+    _ADDS = 4
+    _DONE = 5
+
+    def __init__(self, zone, baseline, txid, question):
+        self.zone = zone
+        self.txid = txid
+        self.question = question
+        self.baseline = baseline
+        self.baseline_soa = _wire_rr(zone.origin, _TYPE_SOA,
+                                    baseline.soa_ttl, baseline.soa_rdata)
+        self.baseline_serial = baseline.serial
+        self.done = False
+        self.confirmed = False
+        self.state = self._FIRST
+        self.target_soa = None
+        self.target_serial = None
+        # Immutable baseline presence, resolved through overlay chains.
+        self.base_index = _mirror_index(baseline)
+        self.reader = baseline.record_wire
+        # Running identity sets: only delta records ever land here.
+        self.deleted = set()
+        self.added = {}
+        # Validated, published-ready steps and cumulative accounting.
+        self.steps = []
+        # Result-image budgets (net of the running adds/deletes).
+        self.image_records = len(baseline.rr_start)
+        self.image_bytes = self._mirror_wire_bytes(baseline)
+        # Inbound payload budget: every SOA plus every full delete/add RR.
+        self.payload_bytes = 0
+        # Per-step scratch.
+        self.old_soa = None
+        self.old_serial = None
+        self.new_soa = None
+        self.new_serial = None
+        self.step_deletes = []
+        self.step_adds = []
+        self.step_seen = set()
+        self.step_bytes = 0
+        # Delta-only zone-rule bookkeeping.  The baseline may hold tens of
+        # thousands of records, so its compact mirror -- never Python dicts
+        # materializing one set per owner -- answers inherited-state queries;
+        # only owners a validated step actually touched are kept here.
+        #   owner -> set of types added/removed across committed steps
+        self.added_types = {}
+        self.removed_types = {}
+        #   (owner, type) -> last TTL established by an addition (if any)
+        self.group_ttl = {}
+        #   delegation point -> set of NS targets added/removed
+        self.added_ns_targets = {}
+        self.removed_ns_targets = {}
+
+    @staticmethod
+    def _mirror_wire_bytes(mirror):
+        return sum(len(mirror.record_wire(i))
+                   for i in range(len(mirror.rr_start)))
+
+    # -- compact baseline + delta state queries ------------------------
+
+    def _baseline_group_ttl(self, owner, rtype):
+        """The baseline TTL of an (owner, type) group, or None if absent."""
+        span = self.baseline._group_span(owner, rtype)
+        if span is None:
+            return None
+        first, _ = span
+        return self.baseline.rr_ttl[first]
+
+    def _baseline_types(self, owner):
+        """Distinct baseline record types owned by ``owner`` (memoized)."""
+        cache = self.__dict__.setdefault("_baseline_type_cache", {})
+        if owner not in cache:
+            types = set()
+            if self.baseline.owner_exists(owner):
+                for index in range(len(self.baseline.rr_start)):
+                    wire = self.reader(index)
+                    _, rec = _read_rr(wire, 0)
+                    if rec.owner == owner:
+                        types.add(rec.rtype)
+            cache[owner] = types
+        return cache[owner]
+
+    def _live_types(self, owner):
+        """Types present at the current committed image plus this step."""
+        types = set(self._baseline_types(owner))
+        types |= self.added_types.get(owner, set())
+        types -= self.removed_types.get(owner, set())
+        # This step's own uncommitted adds/deletes.
+        for wire in self.step_adds:
+            o, t, _, _ = self._tuple(wire)
+            if o == owner:
+                types.add(t)
+        for wire in self.step_deletes:
+            o, t, _, _ = self._tuple(wire)
+            if o == owner and not self._present(wire):
+                types.discard(t)
+        return types
+
+    def _live_ns_targets(self, point):
+        targets = self._baseline_ns_targets(point)
+        targets |= self.added_ns_targets.get(point, set())
+        targets -= self.removed_ns_targets.get(point, set())
+        for wire in self.step_adds:
+            owner, rtype, _, rdata = self._tuple(wire)
+            if owner == point and rtype == _TYPE_NS:
+                _, target = _name_end(rdata, 0)
+                targets.add(target)
+        for wire in self.step_deletes:
+            owner, rtype, _, rdata = self._tuple(wire)
+            if owner == point and rtype == _TYPE_NS and not self._present(wire):
+                _, target = _name_end(rdata, 0)
+                targets.discard(target)
+        return targets
+
+    def _baseline_ns_targets(self, point):
+        targets = set()
+        span = self.baseline._group_span(point, _TYPE_NS)
+        if span is None:
+            return targets
+        first, last = span
+        for index in range(first, last):
+            wire = self.reader(index)
+            _, target = _name_end(wire, 0)
+            targets.add(target)
+        return targets
+
+    def _delegation_points(self, candidate_owners):
+        """Live non-apex NS owners among the baseline and touched owners."""
+        points = set()
+        for owner in candidate_owners:
+            if owner != self.zone.origin and _TYPE_NS in self._live_types(owner):
+                points.add(owner)
+        return sorted(points, key=lambda name: (-name.count(b"."), name))
+
+    # -- frame handling -------------------------------------------------
+
+    def ingest(self, frame):
+        if self.done:
+            raise ValueError("trailing IXFR frame after the closing SOA")
+        pos, qd, an = self._check_frame_header(frame)
+        if qd == 1:
+            pos, _, _, _ = _questions_end(frame)
+        records = []
+        for _ in range(an):
+            end, record = _read_rr(frame, pos)
+            wire = self._canonical(frame, record)
+            records.append((wire, record.rtype))
+            pos = end
+        if pos != len(frame):
+            raise ValueError("trailing IXFR frame bytes")
+        if not records:
+            raise ValueError("IXFR answer section is empty")
+        last = len(records) - 1
+        for index, (wire, rtype) in enumerate(records):
+            self._feed(wire, rtype, index == last, len(records))
+
+    def _check_frame_header(self, frame):
+        if len(frame) < 12:
+            raise ValueError("truncated IXFR message header")
+        rid, flags, qd, an, ns_count, ar_count = struct.unpack_from(
+            "!HHHHHH", frame, 0)
+        if rid != self.txid:
+            raise ValueError("IXFR frame transaction ID mismatch")
+        if not flags & 0x8000:
+            raise ValueError("IXFR frame is not a response")
+        if flags & 0x7800:
+            raise ValueError("IXFR frame is not a standard query response")
+        if not flags & 0x0400:
+            raise ValueError("IXFR frame is not authoritative")
+        if flags & 0x04:
+            raise ValueError("IXFR frame must not be truncated")
+        if (flags & 0x000F) != _RCODE_NOERROR:
+            raise ValueError("IXFR frame RCODE is not NOERROR")
+        if ns_count or ar_count:
+            raise ValueError("IXFR frame must have empty Authority and "
+                             "Additional sections")
+        if qd not in (0, 1):
+            raise ValueError("IXFR frame must carry zero or one question")
+        if qd == 1:
+            q_end, qname, qtype, qclass = _questions_end(frame)
+            if (qname, qtype, qclass) != (self.zone.origin, _TYPE_IXFR,
+                                          _CLASS_IN):
+                raise ValueError("IXFR frame does not echo the IXFR question")
+            if frame[q_end - len(self.question):q_end] != self.question:
+                raise ValueError("IXFR frame question mismatch")
+        elif self.state == self._FIRST:
+            raise ValueError("the first IXFR frame must echo the question")
+        if an == 0:
+            raise ValueError("IXFR answer section is empty")
+        return 12, qd, an
+
+    def _canonical(self, frame, record):
+        if record.rclass != _CLASS_IN:
+            raise ValueError("only IN class records are supported")
+        if record.rtype not in _AXFR_TYPES:
+            raise ValueError("unsupported IXFR record type %d" % record.rtype)
+        if record.rtype == _TYPE_SOA:
+            if record.owner != self.zone.origin:
+                raise ValueError("SOA owner must be the zone apex")
+            rdata = _soa_rdata_decode(frame, record)
+        else:
+            _valid_zone_owner(record.owner, self.zone.origin)
+            if record.rtype in (_TYPE_NS, _TYPE_CNAME):
+                rdata = _name_rdata(frame, record)
+            elif record.rtype == _TYPE_TXT:
+                rdata = SecondaryZone._txt_rdata(frame, record)
+            else:
+                rdata = bytes(frame[record.rdata_start:record.rdata_end])
+            SecondaryZone._check_rdata_shape(record.rtype, rdata)
+        return _wire_rr(record.owner, record.rtype, record.ttl, rdata)
+
+    # -- state machine --------------------------------------------------
+
+    def _feed(self, wire, rtype, last_in_frame, frame_record_count):
+        if self.state == self._FIRST:
+            if rtype != _TYPE_SOA:
+                self._fallback()
+            self._first_soa(wire, frame_record_count)
+            return
+        if self.state == self._WANT_OLD_SOA:
+            # Only the step's old SOA may appear here; an ordinary RR is the
+            # signature of an AXFR-style fallback answer.
+            if rtype != _TYPE_SOA:
+                self._fallback()
+            self._take_old_soa(wire)
+            return
+        if rtype == _TYPE_SOA:
+            self._soa_after_records(wire, last_in_frame)
+            return
+        if self.state == self._DELETES:
+            self._delete(wire)
+        elif self.state == self._ADDS:
+            self._add(wire)
+        else:
+            raise ValueError("unexpected IXFR record")
+
+    @staticmethod
+    def _fallback():
+        raise ValueError(
+            "primary returned a full AXFR-style answer to an IXFR request")
+
+    def _first_soa(self, wire, frame_record_count):
+        if wire == self.baseline_soa:
+            # Equivalent confirmation: one record, finished immediately.
+            if frame_record_count != 1:
+                self._fallback()
+            self.payload_bytes += len(wire)
+            self.done = True
+            self.confirmed = True
+            self.state = self._DONE
+            return
+        serial = self._serial_of(wire)
+        diff = (serial - self.baseline_serial) % _SERIAL_WRAP
+        if diff == 0:
+            raise ValueError(
+                "same serial with different SOA content is not a valid IXFR")
+        if diff >= _SERIAL_HALF:
+            raise ValueError("IXFR target serial is behind or exactly half a "
+                             "circle away from the local serial")
+        self.target_soa = wire
+        self.target_serial = serial
+        self.payload_bytes += len(wire)
+        self._open_step()
+        self.state = self._WANT_OLD_SOA
+
+    def _open_step(self):
+        self.old_soa = None
+        self.old_serial = None
+        self.new_soa = None
+        self.new_serial = None
+        self.step_deletes = []
+        self.step_adds = []
+        self.step_seen = set()
+        self.step_bytes = 0
+
+    def _take_old_soa(self, wire):
+        if wire != self._current_soa_wire():
+            raise ValueError(
+                "a step's old SOA must match the image before the step")
+        self.old_soa = wire
+        self.old_serial = self._serial_of(wire)
+        self.step_bytes += len(wire)
+        self.payload_bytes += len(wire)
+        self.state = self._DELETES
+
+    def _soa_after_records(self, wire, last_in_frame):
+        """An SOA encountered while collecting deletes or additions."""
+        serial = self._serial_of(wire)
+        if self.state == self._DELETES:
+            # The step's new SOA; it must strictly advance this step.
+            distance = (serial - self.old_serial) % _SERIAL_WRAP
+            if not 1 <= distance <= _SERIAL_HALF - 1:
+                raise ValueError("IXFR step must strictly advance the serial")
+            if (self.steps and serial
+                    <= _soa_numbers(self._soa_rdata_of(
+                        self.steps[-1].new_soa))[0]):
+                raise ValueError("IXFR step serials must move forward")
+            self.new_soa = wire
+            self.new_serial = serial
+            self.step_bytes += len(wire)
+            self.payload_bytes += len(wire)
+            self._enforce_payload_budget()
+            self.state = self._ADDS
+            return
+        # state == self._ADDS: either the next step's repeated old SOA, or
+        # the target SOA that closes the whole transaction.
+        if wire == self.target_soa:
+            if not last_in_frame:
+                raise ValueError(
+                    "closing SOA must be the last record in its frame")
+            self._close_step()
+            self.done = True
+            self.state = self._DONE
+            return
+        # A non-target SOA ends the current step and opens the next one.
+        self._close_step()
+        if len(self.steps) >= _IXFR_INBOUND_MAX_STEPS:
+            raise ValueError("IXFR update exceeds four steps")
+        self._open_step()
+        # This same record is the next step's old SOA.
+        if wire != self._current_soa_wire():
+            raise ValueError(
+                "a step's old SOA must match the image before the step")
+        self.old_soa = wire
+        self.old_serial = serial
+        self.step_bytes += len(wire)
+        self.payload_bytes += len(wire)
+        self.state = self._DELETES
+
+    def _current_soa_wire(self):
+        if not self.steps:
+            return self.baseline_soa
+        return self.steps[-1].new_soa
+
+    # -- identity-checked mutations ------------------------------------
+
+    def _present(self, wire):
+        if wire in self.deleted:
+            return False
+        if wire in self.added:
+            return True
+        return self.base_index.lookup(wire, None, None, read=self.reader)
+
+    def _delete(self, wire):
+        if wire in self.step_seen:
+            raise ValueError("duplicate operation inside one IXFR segment")
+        self.step_seen.add(wire)
+        if not self._present(wire):
+            raise ValueError("IXFR deletion does not match a present record")
+        self.step_deletes.append(wire)
+        self.deleted.add(wire)
+        self.added.pop(wire, None)
+        self._account(wire, -1)
+
+    def _add(self, wire):
+        if wire in self.step_seen:
+            raise ValueError("duplicate operation inside one IXFR segment")
+        self.step_seen.add(wire)
+        if self._present(wire):
+            raise ValueError("IXFR addition already exists after deletions")
+        self.step_adds.append(wire)
+        self.added[wire] = True
+        self.deleted.discard(wire)
+        self._account(wire, 1)
+
+    def _account(self, wire, record_delta):
+        length = len(wire)
+        self.step_bytes += length
+        self.payload_bytes += length
+        self.image_records += record_delta
+        self.image_bytes += length * record_delta
+        if self.image_records > _AXFR_MAX_RECORDS:
+            raise ValueError("IXFR result exceeds 65536 records")
+        if self.image_bytes > _AXFR_MAX_TOTAL_BYTES:
+            raise ValueError("IXFR result exceeds 8 MiB of record data")
+        self._enforce_payload_budget()
+
+    def _enforce_payload_budget(self):
+        if self.payload_bytes > _IXFR_INBOUND_MAX_BYTES:
+            raise ValueError("IXFR update exceeds the 512 KiB step budget")
+
+    # -- step closure: serial order and incremental zone rules --------
+
+    def _close_step(self):
+        if self.old_soa is None or self.new_soa is None:
+            raise ValueError("IXFR step is missing an SOA marker")
+        expected_old = (self.steps[-1].new_serial if self.steps
+                        else self.baseline_serial)
+        if self.old_serial != expected_old:
+            raise ValueError("IXFR steps must be contiguous from the baseline")
+        span = sum((s.new_serial - s.old_serial) % _SERIAL_WRAP
+                   for s in self.steps)
+        span += (self.new_serial - self.old_serial) % _SERIAL_WRAP
+        if span >= _SERIAL_HALF:
+            raise ValueError("total IXFR serial span reaches half the circle")
+        if len(self.steps) + 1 > _IXFR_INBOUND_MAX_STEPS:
+            raise ValueError("IXFR update exceeds four steps")
+        self._validate_step()
+        self.steps.append(_HistoryStep(
+            self.old_serial, self.new_serial, self.step_bytes,
+            self.old_soa, self.new_soa,
+            tuple(self.step_deletes), tuple(self.step_adds)))
+        self._commit_step()
+        self.step_seen = set()
+
+    def _validate_step(self):
+        origin = self.zone.origin
+        touched_owners = set()
+        for wire in self.step_deletes + self.step_adds:
+            owner, rtype, _, _ = self._tuple(wire)
+            touched_owners.add(owner)
+            self._check_group_ttl(owner, rtype)
+        self._check_cname_rules(touched_owners)
+        self._check_delegation_rules(touched_owners, origin)
+
+    def _check_group_ttl(self, owner, rtype):
+        # The baseline image already guarantees one TTL per (owner, type).
+        # An addition only breaks it when its TTL disagrees with a surviving
+        # member of the same group, or two additions in the step disagree.
+        added_ttls = {self._tuple(w)[2] for w in self.step_adds
+                      if (self._tuple(w)[0], self._tuple(w)[1])
+                      == (owner, rtype)}
+        if not added_ttls:
+            return
+        surviving = self._group_survives(owner, rtype)
+        if surviving is not None and surviving not in added_ttls:
+            raise ValueError("inconsistent TTL within owner/type group")
+        if len(added_ttls) > 1:
+            raise ValueError("inconsistent TTL within owner/type group")
+
+    def _group_survives(self, owner, rtype):
+        """The TTL of a surviving (present) baseline group member, or None."""
+        span = self.baseline._group_span(owner, rtype)
+        if span is None:
+            return None
+        first, last = span
+        for index in range(first, last):
+            wire = self.reader(index)
+            if self._present(wire):
+                return self.baseline.rr_ttl[index]
+        return None
+
+    def _check_cname_rules(self, touched_owners):
+        for owner in touched_owners:
+            present_types = self._live_types(owner)
+            if _TYPE_CNAME in present_types and len(present_types) > 1:
+                raise ValueError("CNAME owner cannot coexist with other types")
+            targets = {self._tuple(w)[3] for w in self.step_adds
+                       if (self._tuple(w)[0], self._tuple(w)[1])
+                       == (owner, _TYPE_CNAME)}
+            if len(targets) > 1:
+                raise ValueError("CNAME owner has multiple targets")
+
+    def _check_delegation_rules(self, touched_owners, origin):
+        # Delegation points are live non-apex NS owners drawn from the
+        # baseline plus every owner this step touches.
+        candidate_owners = set(touched_owners)
+        for point in self.baseline.delegations:
+            candidate_owners.add(point)
+        points = self._delegation_points(candidate_owners)
+        for index, point in enumerate(points):
+            if point.split(b".")[0] == b"*":
+                raise ValueError("a delegation point cannot be a wildcard")
+            for other in points[index + 1:]:
+                if other == point or other.endswith(b"." + point) \
+                        or point.endswith(b"." + other):
+                    raise ValueError("delegation points cannot be nested")
+        check_owners = set(touched_owners) | set(points)
+        for owner in check_owners:
+            point = next((p for p in points
+                          if owner == p or owner.endswith(b"." + p)), None)
+            if point is None:
+                continue
+            if owner == point:
+                if self._live_types(owner) - {_TYPE_NS}:
+                    raise ValueError(
+                        "delegation point may only hold NS records")
+                continue
+            if self._live_types(owner) - {_TYPE_A, _TYPE_AAAA}:
+                raise ValueError(
+                    "records below a delegation point can only be glue")
+            if owner not in self._live_ns_targets(point):
+                raise ValueError(
+                    "glue owner must be a target of the delegation NS")
+        if _TYPE_NS not in self._live_types(origin):
+            raise ValueError("zone apex must keep an NS record")
+
+    def _commit_step(self):
+        # Fold the validated step into the compact delta-only bookkeeping.
+        # A type flips on the first delete/add of an owner group and flips
+        # back if a later step restores it, so the structures stay small.
+        for wire in self.step_deletes:
+            owner, rtype, _, rdata = self._tuple(wire)
+            if self._present(wire):
+                continue  # still present (duplicate semantics); nothing flips
+            self.removed_types.setdefault(owner, set()).add(rtype)
+            self.added_types.get(owner, set()).discard(rtype)
+            self.group_ttl.pop((owner, rtype), None)
+            if rtype == _TYPE_NS:
+                _, target = _name_end(rdata, 0)
+                self.removed_ns_targets.setdefault(owner, set()).add(target)
+                self.added_ns_targets.get(owner, set()).discard(target)
+        for wire in self.step_adds:
+            owner, rtype, ttl, rdata = self._tuple(wire)
+            self.added_types.setdefault(owner, set()).add(rtype)
+            self.removed_types.get(owner, set()).discard(rtype)
+            self.group_ttl[(owner, rtype)] = ttl
+            if rtype == _TYPE_NS:
+                _, target = _name_end(rdata, 0)
+                self.added_ns_targets.setdefault(owner, set()).add(target)
+                self.removed_ns_targets.get(owner, set()).discard(target)
+
+    @staticmethod
+    def _tuple(wire):
+        _, rr = _read_rr(wire, 0)
+        return (rr.owner, rr.rtype, rr.ttl,
+                bytes(wire[rr.rdata_start:rr.rdata_end]))
+
+    @staticmethod
+    def _serial_of(wire):
+        _, rr = _read_rr(wire, 0)
+        return _soa_numbers(bytes(wire[rr.rdata_start:rr.rdata_end]))[0]
+
+    @staticmethod
+    def _soa_rdata_of(wire):
+        _, rr = _read_rr(wire, 0)
+        return bytes(wire[rr.rdata_start:rr.rdata_end])
+
+    # -- publication ----------------------------------------------------
+
+    def publish(self, zone, now):
+        """Swap in the validated image; return the now-active serial."""
+        baseline = self.baseline
+        if self.confirmed:
+            # Equivalent content: restart only the validity clock.  The
+            # mirror object and the history are retained, so open streams
+            # keep their exact version promises.
+            expire = _soa_numbers(baseline.soa_rdata)[3]
+            with zone._lock:
+                baseline.expires_at = now + expire
+                return baseline.serial
+        delegations, ns_targets = self._published_delegations()
+        mirror = zone._build_overlay(baseline, self.steps,
+                                     delegations, ns_targets, now)
+        history, history_bytes = zone._append_incremental_history(
+            self.steps)
+        with zone._lock:
+            zone._mirror = mirror
+            zone._history = history
+            zone._history_bytes = history_bytes
+        return mirror.serial
+
+    def _published_delegations(self):
+        """Final (delegation points, point -> live NS targets) for publish."""
+        candidates = set(self.baseline.delegations)
+        for owner in set(self.added_types) | set(self.removed_types):
+            candidates.add(owner)
+        points = self._delegation_points(candidates)
+        ns_targets = {point: self._live_ns_targets(point)
+                      for point in points}
+        return points, ns_targets
 
 
 class SecondaryZone:
@@ -1150,6 +1868,8 @@ class SecondaryZone:
         self.clock = clock
         self.timeout = timeout
         self._lock = threading.Lock()
+        # One flag serializes both refresh kinds: a full AXFR and an
+        # incremental IXFR are mutually exclusive on one instance.
         self._refreshing = False
         self._closed = False
         self._mirror = None
@@ -1192,6 +1912,62 @@ class SecondaryZone:
         finally:
             with self._lock:
                 self._refreshing = False
+
+    def refresh_incremental(self):
+        """Run one inbound IXFR catch-up; return the active unsigned serial.
+
+        The first install always uses ``refresh()`` (full AXFR).  This
+        method requires a last-successful image -- it may be expired, in
+        which case a successful exchange also makes the zone answerable
+        again -- and refuses without touching the network when the zone is
+        closed or any refresh of either kind is already running.  Any
+        failure leaves the served image, validity deadline and the
+        downstream-transfer history exactly as they were.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("secondary zone is closed")
+            if self._refreshing:
+                raise RuntimeError("refresh already in progress")
+            baseline = self._mirror
+            if baseline is None:
+                raise RuntimeError(
+                    "no mirrored zone: the first install must use refresh()")
+            self._refreshing = True
+        try:
+            return self._do_refresh_incremental(baseline)
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    # -- inbound incremental refresh -----------------------------------
+
+    def _do_refresh_incremental(self, baseline):
+        txid = self._next_txid()
+        question = (_encode_name(self.origin)
+                    + struct.pack("!HH", _TYPE_IXFR, _CLASS_IN))
+        baseline_soa = _wire_rr(self.origin, _TYPE_SOA,
+                                baseline.soa_ttl, baseline.soa_rdata)
+        request = (struct.pack("!HHHHHH", txid, 0x0000, 1, 0, 1, 0)
+                   + question + baseline_soa)
+        assembler = _IxfrAssembler(self, baseline, txid, question)
+        frame_count = 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self.timeout)
+            sock.connect(self.primary)
+            # Exactly one request on this single connection.
+            sock.sendall(struct.pack("!H", len(request)) + request)
+            while not assembler.done:
+                frame = self._read_frame(sock)
+                frame_count += 1
+                if frame_count > _IXFR_INBOUND_MAX_FRAMES:
+                    raise ValueError("IXFR exceeds 1024 frames")
+                assembler.ingest(frame)
+        # An EOF before the confirmation SOA or the closing SOA is a
+        # truncated transaction; the assembler marks completion itself.
+        if not assembler.done:
+            raise ValueError("premature EOF before the IXFR closing SOA")
+        return assembler.publish(self, self.clock())
 
     # -- transfer -------------------------------------------------------
 
@@ -1600,13 +2376,7 @@ class SecondaryZone:
         for owner, rtype, ttl, rdata in self._iter_rr(
                 count, rr_type, rr_ttl, blob, rr_start):
             expected.add((owner, rtype, ttl, rdata))
-        actual = set()
-        for index in range(len(mirror.rr_start)):
-            start = mirror.rr_start[index]
-            end = mirror._rr_end(index)
-            _, rr = _read_rr(mirror.blob, start)
-            actual.add((rr.owner, rr.rtype, rr.ttl,
-                        bytes(mirror.blob[rr.rdata_start:rr.rdata_end])))
+        actual = set(mirror.iter_tuples())
         return actual == expected
 
     # -- outbound IXFR history -----------------------------------------
@@ -1670,30 +2440,271 @@ class SecondaryZone:
         new_soa = _wire_rr(self.origin, _TYPE_SOA, mirror.soa_ttl,
                            mirror.soa_rdata)
         budget = _IXFR_MAX_HISTORY_BYTES - len(old_soa) - len(new_soa)
-        old_index = _mirror_index(old)
-        new_index = _mirror_index(mirror)
-        added = []
-        deleted = []
+        old_wires = [w for w in (old.record_wire(i)
+                                 for i in range(len(old.rr_start)))
+                     if self._rr_type_of(w) != _TYPE_SOA]
+        new_wires = [w for w in (mirror.record_wire(i)
+                                 for i in range(len(mirror.rr_start)))
+                     if self._rr_type_of(w) != _TYPE_SOA]
+        old_set = set(old_wires)
+        new_set = set(new_wires)
+        added = [w for w in new_wires if w not in old_set]
+        deleted = [w for w in old_wires if w not in new_set]
         size = len(old_soa) + len(new_soa)
-        for image, index, other_blob, other_starts, out in (
-                (mirror, old_index, old.blob, old.rr_start, added),
-                (old, new_index, mirror.blob, mirror.rr_start, deleted)):
-            for position in range(len(image.rr_start)):
-                start = image.rr_start[position]
-                _, rr = _read_rr(image.blob, start)
-                if rr.rtype == _TYPE_SOA:
-                    continue
-                wire = bytes(image.blob[start:image._rr_end(position)])
-                if index.lookup(wire, other_blob, other_starts):
-                    continue
-                out.append(wire)
-                size += len(wire)
-                if size > budget:
-                    del old_index, new_index
-                    return None
-        del old_index, new_index
+        for wire in added + deleted:
+            size += len(wire)
+            if size > budget:
+                return None
         return _HistoryStep(old.serial, mirror.serial, size, old_soa, new_soa,
                             tuple(deleted), tuple(added))
+
+    # -- inbound IXFR overlay construction -----------------------------
+
+    def _build_overlay(self, baseline, steps, delegations, ns_targets, now):
+        """Build a parent-chained overlay image from validated IXFR steps.
+
+        The baseline image is never copied: surviving records keep pointing
+        at it through ``_PARENT_INDEX_FLAG`` entries and only the net newly
+        added RRs get a small own blob.  The group/span arrays and the name
+        table are rebuilt so the overlay answers queries exactly like a flat
+        image while sharing its predecessor's bulk storage.  ``delegations``
+        and ``ns_targets`` are the final, already validated publication state.
+        """
+        # Net effect of the whole transaction on ordinary (non-SOA) records.
+        net_add_wires = {}
+        net_delete = set()
+        for step in steps:
+            for wire in step.deletions:
+                if self._rr_type_of(wire) != _TYPE_SOA:
+                    net_delete.add(wire)
+                    net_add_wires.pop(wire, None)
+            for wire in step.additions:
+                if self._rr_type_of(wire) == _TYPE_SOA:
+                    continue
+                net_delete.discard(wire)
+                net_add_wires[wire] = True
+        additions = list(net_add_wires)
+
+        # Name table: keep the baseline owner ids and append only owners
+        # that are genuinely new (not present anywhere in the parent chain).
+        # Baseline overlays already assign stable ids through their own
+        # resolver, so reuse it instead of assuming a flat name table.
+        id_origin = baseline.name_id_space_size()
+        packed = _NameTable._PackedSet()
+        for wire in additions:
+            owner = self._rr_owner_of(wire)
+            if not baseline.owner_exists(owner):
+                packed.add(owner)
+        local_names = _NameTable.from_packed(packed)
+        del packed
+        local_owner_count = len(local_names.offsets)
+
+        def name_id(owner):
+            # An owner known to the baseline (in either its inherited table
+            # or one of its overlay additions) keeps its stable id.
+            try:
+                return baseline._name_id(owner)
+            except KeyError:
+                pass
+            local_idx = local_names.index_of(owner)
+            if local_idx < local_owner_count \
+                    and local_names.name_at(local_idx) == owner:
+                return id_origin + local_idx
+            raise KeyError(owner)
+
+        additions.sort(key=lambda w: (name_id(self._rr_owner_of(w)),
+                                      self._rr_type_of(w)))
+
+        target_soa = steps[-1].new_soa
+        target_soa_ttl, target_soa_rdata = self._soa_parts(target_soa)
+        soa_wire = _wire_rr(self.origin, _TYPE_SOA,
+                            target_soa_ttl, target_soa_rdata)
+        # Treat the replacement apex SOA as an own-blob addition; the
+        # inherited baseline SOA is skipped below, so exactly one survives.
+        additions.append(soa_wire)
+        additions.sort(key=lambda w: (name_id(self._rr_owner_of(w)),
+                                      self._rr_type_of(w)))
+
+        blob = bytearray()
+        rr_start = array("I")
+        rr_type = array("B")
+        rr_ttl = array("I")
+        owner_ids = array("I")
+        add_pos = 0
+        add_count = len(additions)
+
+        def emit_addition(wire):
+            owner, rtype, ttl, rdata = self._wire_parts(wire)
+            rr_start.append(len(blob))  # own-blob offset: no parent flag
+            blob.extend(_wire_rr(owner, rtype, ttl, rdata))
+            rr_type.append(rtype)
+            rr_ttl.append(ttl)
+            owner_ids.append(name_id(owner))
+
+        def emit_inherited(index, owner):
+            # Every inherited record is a flagged reference to the immediate
+            # baseline by its baseline-local index; record_wire resolves one
+            # level, and a baseline that is itself an overlay continues the
+            # chain through its own flagged entries.
+            rr_start.append(index | _PARENT_INDEX_FLAG)
+            rr_type.append(baseline.rr_type[index])
+            rr_ttl.append(baseline.rr_ttl[index])
+            owner_ids.append(name_id(owner))
+
+        # Pure two-way merge of the baseline's already (owner, type)-sorted
+        # records and the sorted net additions.  Deleted inherited records
+        # and the old apex SOA are skipped.  No full-size sort temporaries are
+        # allocated, keeping the publish-time RSS peak close to the retained
+        # overlay size even for a tens-of-thousands-record baseline.
+        base_count = len(baseline.rr_start)
+        base_index = 0
+        while base_index < base_count or add_pos < add_count:
+            if add_pos >= add_count:
+                take_inherited = True
+            elif base_index >= base_count:
+                take_inherited = False
+            else:
+                inherited_wire = baseline.record_wire(base_index)
+                _, inherited = _read_rr(inherited_wire, 0)
+                akey = (name_id(self._rr_owner_of(additions[add_pos])),
+                        self._rr_type_of(additions[add_pos]))
+                bkey = (name_id(inherited.owner), inherited.rtype)
+                take_inherited = bkey < akey
+            if take_inherited:
+                inherited_wire = baseline.record_wire(base_index)
+                _, inherited = _read_rr(inherited_wire, 0)
+                base_index += 1
+                if inherited_wire in net_delete or \
+                        inherited.rtype == _TYPE_SOA:
+                    continue
+                emit_inherited(base_index - 1, inherited.owner)
+            else:
+                emit_addition(additions[add_pos])
+                add_pos += 1
+
+        # The merge already emits in (owner id, type) order, so group spans
+        # are derived in one linear pass without a radix re-sort.
+        group_name = array("I")
+        group_type = array("B")
+        group_first = array("I")
+        group_last = array("I")
+        run_start = 0
+        count = len(rr_start)
+        for position in range(count):
+            key = (owner_ids[position], rr_type[position])
+            last_in_run = (
+                position + 1 == count
+                or (owner_ids[position + 1], rr_type[position + 1]) != key)
+            if last_in_run:
+                group_name.append(key[0])
+                group_type.append(key[1])
+                group_first.append(run_start)
+                group_last.append(position + 1)
+                run_start = position + 1
+
+        # Owners that hold at least one surviving group, plus the empty
+        # non-terminals above them inside the origin (mirroring the flat
+        # image's existence semantics).  Ids are stable across the parent and
+        # overlay name tables, so inherited and new owners share one space.
+        live_ids = set(group_name)
+        origin_labels = self.origin.split(b".")
+
+        def owner_for_id(owner_id):
+            # The baseline image resolves every id it can reach: root-table
+            # ids directly and its own overlay additions past the root size.
+            return baseline._name_for_id(owner_id)
+
+        for owner_id in list(live_ids):
+            try:
+                owner_name = owner_for_id(owner_id)
+            except KeyError:
+                continue
+            labels = owner_name.split(b".")
+            # Ents are every label strictly between the owner and the apex;
+            # a missing id simply means that ancestor carries no group here
+            # and contributes nothing to the existence set.
+            for cut in range(1, len(labels) - len(origin_labels) + 1):
+                ent = b".".join(labels[cut:])
+                try:
+                    live_ids.add(name_id(ent))
+                except KeyError:
+                    continue
+        live_owner_ids = frozenset(live_ids)
+        del owner_ids
+
+        # ``delegations`` arrives pre-sorted and validated.
+        glue = self._build_glue(delegations, ns_targets, rr_start,
+                                rr_type, baseline, blob)
+        expire = _soa_numbers(target_soa_rdata)[3]
+        return _ZoneMirror(
+            self.origin, target_soa_ttl, target_soa_rdata, now + expire,
+            blob, rr_start, rr_type, rr_ttl, baseline.names,
+            group_name, group_type, group_first, group_last,
+            delegations, glue, parent=baseline, local_names=local_names,
+            live_owner_ids=live_owner_ids, local_id_base=id_origin)
+
+    def _build_glue(self, delegations, ns_targets, rr_start, rr_type,
+                    baseline, blob):
+        glue = {}
+        for point in delegations:
+            targets = ns_targets.get(point, ())
+            owners = set()
+            for index in range(len(rr_start)):
+                if rr_type[index] not in (_TYPE_A, _TYPE_AAAA):
+                    continue
+                entry = rr_start[index]
+                if entry & _PARENT_INDEX_FLAG:
+                    wire = baseline.record_wire(entry & ~_PARENT_INDEX_FLAG)
+                else:
+                    end = self._rr_end_static(blob, rr_start, index)
+                    wire = bytes(blob[entry:end])
+                owner = self._rr_owner_of(wire)
+                if owner in targets and (
+                        owner == point or owner.endswith(b"." + point)):
+                    owners.add(owner)
+            glue[point] = frozenset(owners)
+        return glue
+
+    @staticmethod
+    def _rr_type_of(wire):
+        return _read_rr(wire, 0)[1].rtype
+
+    @staticmethod
+    def _rr_owner_of(wire):
+        return _read_rr(wire, 0)[1].owner
+
+    @staticmethod
+    def _wire_parts(wire):
+        _, rr = _read_rr(wire, 0)
+        return (rr.owner, rr.rtype, rr.ttl,
+                bytes(wire[rr.rdata_start:rr.rdata_end]))
+
+    @staticmethod
+    def _soa_parts(wire):
+        _, rr = _read_rr(wire, 0)
+        return rr.ttl, bytes(wire[rr.rdata_start:rr.rdata_end])
+
+    def _append_incremental_history(self, steps):
+        """Append validated inbound steps to the retained downstream suffix.
+
+        The inbound steps already obey the four-step and 512 KiB caps; the
+        same contiguous-suffix, half-circle and byte-budget trimming as the
+        AXFR-derived history is applied so downstream eligibility is
+        identical regardless of how a publication was produced.
+        """
+        candidate = self._history + list(steps)
+        while len(candidate) > _IXFR_MAX_STEPS:
+            candidate.pop(0)
+        while candidate and sum(s.size for s in candidate) \
+                > _IXFR_MAX_HISTORY_BYTES:
+            candidate.pop(0)
+        span = sum((s.new_serial - s.old_serial) % _SERIAL_WRAP
+                   for s in candidate)
+        while candidate and span >= _SERIAL_HALF:
+            span -= (candidate[0].new_serial - candidate[0].old_serial) \
+                % _SERIAL_WRAP
+            candidate.pop(0)
+        return candidate, sum(s.size for s in candidate)
 
     # -- application queries -------------------------------------------
 
@@ -1838,7 +2849,7 @@ class SecondaryZone:
             if self._streams > 0:
                 self._streams -= 1
 
-    def open_transfer(self, query):
+    def open_transfer(self, query, *, match_base=False):
         """Answer one AXFR/IXFR request from an already-open TCP connection.
 
         ``query`` and the yielded messages carry no TCP length prefix; the
@@ -1847,6 +2858,12 @@ class SecondaryZone:
         produced; a successful call captures the served image and answer
         so later refreshes, eviction, expiry or ``close()`` cannot change
         it.  At most two streams may be outstanding on this instance.
+
+        With ``match_base=True`` an incremental answer additionally
+        requires the requester's apex SOA RDATA (all decoded fields, TTL
+        and name-encoding ignored) to match the retained step's starting
+        SOA; otherwise the request falls back to the current full zone
+        while still keeping its IXFR question in the first frame.
         """
         request = _parse_transfer_query(query, self.origin)
         with self._lock:
@@ -1858,21 +2875,23 @@ class SecondaryZone:
             # Decide deliverability first: an illegal serial (e.g. exactly
             # half the serial space) is a ValueError even when slots are
             # full, so only a legal deliverable request reports busy.
-            plan = self._transfer_plan(request, mirror)
+            plan = self._transfer_plan(request, mirror, match_base)
             if self._streams >= _MAX_TRANSFER_STREAMS:
                 raise DNSBusyError("too many open transfer streams")
             self._streams += 1
         messages = self._serialize_transfer(request, plan, mirror)
         return _TransferStream(self, messages)
 
-    def _transfer_plan(self, request, mirror):
+    def _transfer_plan(self, request, mirror, match_base=False):
         """Decide what an accepted transfer request should deliver.
 
         Returns ``("full", None)`` for a full AXFR-style sequence,
         ``("soa", None)`` for the lone current SOA, or
         ``("ixfr", steps)`` with the captured retained step suffix that
         starts exactly at the requester's serial.  The requester's serial
-        is compared with the 32-bit serial-space order.
+        is compared with the 32-bit serial-space order.  Under
+        ``match_base`` the requester's SOA RDATA must also match the
+        suffix's starting SOA or the answer falls back to the full zone.
         """
         if request.qtype == _TYPE_AXFR:
             return "full", None
@@ -1887,8 +2906,17 @@ class SecondaryZone:
         # fall back to a full AXFR-style record sequence.
         history = self._history
         for index, step in enumerate(history):
-            if step.old_serial == request.serial:
-                return "ixfr", list(history[index:])
+            if step.old_serial != request.serial:
+                continue
+            if match_base:
+                _, base_rr = _read_rr(step.old_soa, 0)
+                base_rdata = bytes(
+                    step.old_soa[base_rr.rdata_start:base_rr.rdata_end])
+                # Decoded RDATA only: the request SOA's TTL and equivalent
+                # name encodings do not participate in the eligibility test.
+                if not _soa_rdata_equivalent(request.soa_rdata, base_rdata):
+                    return "full", None
+            return "ixfr", list(history[index:])
         return "full", None
 
     def _serialize_transfer(self, request, plan, mirror):
