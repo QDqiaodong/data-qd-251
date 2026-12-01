@@ -33,6 +33,7 @@ _TYPE_SOA = 6
 _TYPE_TXT = 16
 _TYPE_AAAA = 28
 _TYPE_OPT = 41
+_TYPE_IXFR = 251
 _TYPE_AXFR = 252
 _CLASS_IN = 1
 _RCODE_NOERROR = 0
@@ -477,6 +478,12 @@ _SOA_FIELDS = 20                # serial/refresh/retry/expire/minimum
 _SERIAL_WRAP = 1 << 32
 _SERIAL_HALF = 1 << 31
 
+# Outbound transfer history (the IXFR delta chain served to downstreams).
+_IXFR_MAX_STEPS = 4
+_IXFR_MAX_HISTORY_BYTES = 512 * 1024
+_TRANSFER_MAX_MESSAGE = 16 * 1024
+_MAX_TRANSFER_STREAMS = 2
+
 
 def _normalize_origin(origin):
     """Validate a non-root ASCII DNS zone origin; return lowered labels."""
@@ -541,6 +548,239 @@ def _soa_numbers(rdata):
     return struct.unpack_from("!IIIII", rdata, len(rdata) - _SOA_FIELDS)
 
 
+def _strict_question(packet):
+    """Parse the single question, rejecting any compression in its name.
+
+    Only the question name must be uncompressed; returns
+    ``(name, qtype, qclass, question_end)`` with the name lowered and
+    dot-joined.
+    """
+    pos = 12
+    labels = []
+    name_len = 0
+    while True:
+        if pos >= len(packet):
+            raise ValueError("truncated DNS question name")
+        length = packet[pos]
+        if length & 0xC0:
+            raise ValueError("question name must not be compressed")
+        pos += 1
+        if length == 0:
+            break
+        if length > 63:
+            raise ValueError("invalid DNS question label")
+        if pos + length > len(packet):
+            raise ValueError("truncated DNS question label")
+        labels.append(packet[pos:pos + length].lower())
+        name_len += length + 1
+        pos += length
+    if name_len > 255:
+        raise ValueError("DNS question name too long")
+    name = b".".join(labels)
+    if pos + 4 > len(packet):
+        raise ValueError("truncated DNS question")
+    qtype, qclass = struct.unpack_from("!HH", packet, pos)
+    return name, qtype, qclass, pos + 4
+
+
+class _HistoryStep:
+    """One validated old-serial -> new-serial incremental change.
+
+    ``old_soa``/``new_soa`` are full decompressed RR bytes identifying the
+    step ends; ``deletions``/``additions`` are tuples of full decompressed
+    RR bytes.  ``size`` is the accounting figure used against the retained
+    history budget (both SOAs plus every deleted and added RR).
+    """
+
+    __slots__ = ("old_serial", "new_serial", "size", "old_soa", "new_soa",
+                 "deletions", "additions")
+
+    def __init__(self, old_serial, new_serial, size, old_soa, new_soa,
+                 deletions, additions):
+        self.old_serial = old_serial
+        self.new_serial = new_serial
+        self.size = size
+        self.old_soa = old_soa
+        self.new_soa = new_soa
+        self.deletions = deletions
+        self.additions = additions
+
+
+def _wire_rr(owner, rtype, ttl, rdata):
+    """Full decompressed RR wire bytes (IN class, uncompressed owner)."""
+    return (_encode_name(owner)
+            + struct.pack("!HHIH", rtype, _CLASS_IN, ttl, len(rdata)) + rdata)
+
+
+def _mirror_non_soa(mirror):
+    """Yield decoded non-SOA (owner, type, TTL, RDATA) records."""
+    blob = mirror.blob
+    for index in range(len(mirror.rr_start)):
+        _, rr = _read_rr(blob, mirror.rr_start[index])
+        if rr.rtype == _TYPE_SOA:
+            continue
+        yield (rr.owner, rr.rtype, rr.ttl,
+               bytes(blob[rr.rdata_start:rr.rdata_end]))
+
+
+def _mirror_index(mirror):
+    """Compact hash index over a mirror's canonical uncompressed RR bytes.
+
+    Stored records already hold ``owner + type + class + TTL + RDLENGTH +
+    RDATA`` uncompressed and lowercased, so two records are the same
+    record iff those stored bytes are equal.  Returning a ``_HashIndex``
+    bound to the mirror's own ``blob``/``rr_start`` lets a caller test a
+    record from another image without materializing a Python set of every
+    RR (which would cost several MiB per 65k records).
+    """
+    index = _HashIndex()
+    blob = mirror.blob
+    for position in range(len(mirror.rr_start)):
+        start = mirror.rr_start[position]
+        index.lookup_or_insert(bytes(blob[start:mirror._rr_end(position)])[:],
+                               blob, mirror.rr_start)
+    return index
+
+
+class _TransferStream:
+    """A lazily produced outbound zone-transfer message stream.
+
+    Opening reserves one of the instance's two stream slots; the slot is
+    released on exhaustion, on ``close()`` or when iterating raises.  The
+    captured mirror and chosen result are immutable, so later refreshes,
+    history eviction, expiry or ``close()`` cannot change what is served.
+    Callers read and close one stream serially; it is not thread-safe.
+    """
+
+    __slots__ = ("_zone", "_messages", "_closed", "_released")
+
+    def __init__(self, zone, messages):
+        self._zone = zone
+        self._messages = messages
+        self._closed = False
+        self._released = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        try:
+            return next(self._messages)
+        except StopIteration:
+            self._stop()
+            raise
+        except BaseException:
+            self._stop()
+            raise
+
+    def _stop(self):
+        self._closed = True
+        if self._messages is not None:
+            try:
+                self._messages.close()
+            except (AttributeError, ValueError):
+                pass
+        self._release()
+
+    def close(self):
+        """Release the slot and drop unread messages; idempotent."""
+        if self._closed:
+            return
+        self._stop()
+
+    def _release(self):
+        if self._released:
+            return
+        self._released = True
+        zone = self._zone
+        self._zone = None
+        if zone is not None:
+            try:
+                zone._release_transfer_stream()
+            except (AttributeError, RuntimeError):
+                pass
+
+
+class _TransferRequest:
+    """A validated AXFR/IXFR request for ``SecondaryZone.open_transfer``."""
+
+    __slots__ = ("txid", "question", "qtype", "serial")
+
+    def __init__(self, txid, question, qtype, serial):
+        self.txid = txid
+        self.question = question  # exact uncompressed question bytes
+        self.qtype = qtype
+        self.serial = serial      # IXFR requester's serial, None for AXFR
+
+
+def _parse_transfer_query(packet, origin):
+    """Validate an inbound AXFR/IXFR request against ``origin``.
+
+    Returns a ``_TransferRequest``; structural, type or zone mismatches
+    raise ``ValueError`` before any state is consulted.
+    """
+    if not isinstance(packet, (bytes, bytearray, memoryview)):
+        raise ValueError("transfer query must be bytes")
+    if len(packet) > 4096:
+        raise ValueError("transfer query exceeds 4096 bytes")
+    if len(packet) < 12:
+        raise ValueError("truncated DNS header")
+    txid, flags, qd, an, ns, ar = struct.unpack_from("!HHHHHH", packet, 0)
+    if flags != 0:
+        raise ValueError("transfer query flags must be zero")
+    if qd != 1:
+        raise ValueError("transfer query must carry exactly one question")
+    if an:
+        raise ValueError("transfer query must have an empty Answer section")
+    if ar:
+        raise ValueError("transfer query must have an empty Additional section")
+    name, qtype, qclass, q_end = _strict_question(packet)
+    if name != origin or qclass != _CLASS_IN:
+        raise ValueError("transfer query must name this zone in class IN")
+    if qtype == _TYPE_AXFR:
+        if ns:
+            raise ValueError("AXFR query must have an empty Authority section")
+        if q_end != len(packet):
+            raise ValueError("trailing bytes in transfer query")
+        serial = None
+    elif qtype == _TYPE_IXFR:
+        if ns != 1:
+            raise ValueError("IXFR query must carry exactly one SOA")
+        serial, end = _ixfr_request_serial(packet, q_end, origin)
+        if end != len(packet):
+            raise ValueError("trailing bytes in transfer query")
+    else:
+        raise ValueError("transfer query must be AXFR or IXFR")
+    return _TransferRequest(txid, bytes(packet[12:q_end]), qtype, serial)
+
+
+def _ixfr_request_serial(packet, q_end, origin):
+    """Decode the single complete apex IN SOA in an IXFR request.
+
+    Returns ``(serial, end)`` where ``end`` is the offset just past the
+    record; names inside the RDATA may be legitimately compressed.
+    """
+    pos, owner = _name_end(packet, q_end)
+    if owner != origin:
+        raise ValueError("authority SOA owner must be the zone apex")
+    if pos + 10 > len(packet):
+        raise ValueError("truncated authority SOA")
+    rtype, rclass, ttl, rdlength = struct.unpack_from("!HHIH", packet, pos)
+    if rtype != _TYPE_SOA or rclass != _CLASS_IN:
+        raise ValueError("authority record must be an IN SOA")
+    pos += 10
+    if pos + rdlength > len(packet):
+        raise ValueError("truncated SOA RDATA")
+    rr = _RR(owner, rtype, rclass, ttl, pos, pos + rdlength)
+    rdata = _soa_rdata_decode(packet, rr)
+    return _soa_numbers(rdata)[0], pos + rdlength
+
+
+
+
+
 class _HashIndex:
     """Open-addressing hash table mapping RR-wire hash -> RR index.
 
@@ -597,6 +837,22 @@ class _HashIndex:
                 end = SecondaryZone._rr_end_static(blob, rr_start, existing)
                 if bytes(blob[start:end]) == wire:
                     return existing, True
+            probe = (probe + 1) & self.mask
+
+    def lookup(self, wire, blob, rr_start):
+        """Return True when an uncompressed wire RR is already present."""
+        wire_hash = hash(wire) & 0xFFFFFFFF or 1
+        probe = wire_hash & self.mask
+        while True:
+            value = self.hashes[probe]
+            if value == 0:
+                return False
+            if value == wire_hash:
+                existing = self.indices[probe]
+                start = rr_start[existing]
+                end = SecondaryZone._rr_end_static(blob, rr_start, existing)
+                if bytes(blob[start:end]) == wire:
+                    return True
             probe = (probe + 1) & self.mask
 
 
@@ -898,6 +1154,12 @@ class SecondaryZone:
         self._closed = False
         self._mirror = None
         self._txid = 0x4241  # first refresh therefore uses 0x4242
+        # Outbound IXFR history: a suffix of contiguous steps ending at the
+        # current serial.  ``_history_bytes`` is their accounted total.
+        self._history = []
+        self._history_bytes = 0
+        # Count of live outbound transfer streams (max two on one instance).
+        self._streams = 0
 
     def _next_txid(self):
         self._txid = (self._txid + 1) & 0xFFFF
@@ -914,6 +1176,8 @@ class SecondaryZone:
         with self._lock:
             self._closed = True
             self._mirror = None
+            self._history = []
+            self._history_bytes = 0
 
     def refresh(self):
         """Run one full AXFR; return the serial that is now in effect."""
@@ -1002,8 +1266,13 @@ class SecondaryZone:
         # Repeated candidate reallocations leave freed glibc heap pages
         # resident; return them so the peak RSS reflects retained mirrors.
         self._release_free_heap()
+        # Compute the retained IXFR history before publishing the new image,
+        # so the mirror and its chain always describe the same publication.
+        history, history_bytes = self._advance_history(old, mirror)
         with self._lock:
             self._mirror = mirror
+            self._history = history
+            self._history_bytes = history_bytes
         return mirror.serial
 
     @staticmethod
@@ -1340,6 +1609,92 @@ class SecondaryZone:
                         bytes(mirror.blob[rr.rdata_start:rr.rdata_end])))
         return actual == expected
 
+    # -- outbound IXFR history -----------------------------------------
+
+    def _advance_history(self, old, mirror):
+        """Return ``(history, bytes)`` after publishing ``mirror``.
+
+        A same-serial refresh re-confirms validity only: the chain is kept
+        as-is.  A newer serial either appends one step (the exact diff from
+        ``old`` to ``mirror``) or, when the total would exceed the bound, is
+        published with the longest contiguous suffix that fits -- possibly
+        empty, when that one step alone is over the budget.  The suffix's
+        serial distances must also sum to under 2^31 across the retained
+        steps, so a chain never spans a half-circle of the serial space.
+        """
+        new_serial = mirror.serial
+        if old is None:
+            return [], 0
+        if (new_serial - old.serial) % _SERIAL_WRAP == 0:
+            return self._history, self._history_bytes
+        step = self._diff_step(old, mirror)
+        if step is None or step.size > _IXFR_MAX_HISTORY_BYTES:
+            # The new step alone overflows the retained budget: publish it
+            # with no usable suffix.  Later small steps start a fresh suffix
+            # on the new baseline, since the chain's endpoints stay
+            # contiguous by serial.
+            return [], 0
+        candidate = self._history + [step]
+        while len(candidate) > _IXFR_MAX_STEPS:
+            candidate.pop(0)
+        while candidate and sum(s.size for s in candidate) \
+                > _IXFR_MAX_HISTORY_BYTES:
+            candidate.pop(0)
+        # The retained suffix must span less than half the serial space, so
+        # a requester can tell "behind" from "ahead" unambiguously across
+        # the 4294967295 -> 0 wrap.  Each step's forward distance is already
+        # in 1..2^31-1; their plain sum must stay under 2^31.
+        span = sum((s.new_serial - s.old_serial) % _SERIAL_WRAP
+                   for s in candidate)
+        while candidate and span >= _SERIAL_HALF:
+            span -= (candidate[0].new_serial - candidate[0].old_serial) % \
+                _SERIAL_WRAP
+            candidate.pop(0)
+        return candidate, sum(s.size for s in candidate)
+
+    def _diff_step(self, old, mirror):
+        """Build the one-step diff from ``old``'s image to ``mirror``'s.
+
+        Equality is decoded: owner (lowered, uncompressed), type, TTL and
+        decompressed RDATA.  Both images store each distinct RR as its
+        canonical uncompressed wire bytes, so a record is present iff those
+        bytes are found in the other image's compact hash index.  Only a
+        TTL change therefore shows up as a delete plus an add; reordered or
+        duplicated records, name case and legal compression produce no
+        change.  The apex SOAs are the step markers and are never treated
+        as ordinary records.  Returns None once the accumulated step size
+        exceeds the retained budget: such a step is never retained and
+        need not be materialized to the last record.
+        """
+        old_soa = _wire_rr(self.origin, _TYPE_SOA, old.soa_ttl, old.soa_rdata)
+        new_soa = _wire_rr(self.origin, _TYPE_SOA, mirror.soa_ttl,
+                           mirror.soa_rdata)
+        budget = _IXFR_MAX_HISTORY_BYTES - len(old_soa) - len(new_soa)
+        old_index = _mirror_index(old)
+        new_index = _mirror_index(mirror)
+        added = []
+        deleted = []
+        size = len(old_soa) + len(new_soa)
+        for image, index, other_blob, other_starts, out in (
+                (mirror, old_index, old.blob, old.rr_start, added),
+                (old, new_index, mirror.blob, mirror.rr_start, deleted)):
+            for position in range(len(image.rr_start)):
+                start = image.rr_start[position]
+                _, rr = _read_rr(image.blob, start)
+                if rr.rtype == _TYPE_SOA:
+                    continue
+                wire = bytes(image.blob[start:image._rr_end(position)])
+                if index.lookup(wire, other_blob, other_starts):
+                    continue
+                out.append(wire)
+                size += len(wire)
+                if size > budget:
+                    del old_index, new_index
+                    return None
+        del old_index, new_index
+        return _HistoryStep(old.serial, mirror.serial, size, old_soa, new_soa,
+                            tuple(deleted), tuple(added))
+
     # -- application queries -------------------------------------------
 
     @staticmethod
@@ -1474,6 +1829,131 @@ class SecondaryZone:
         if has_edns:
             msg += b"\x00" + struct.pack("!HHIH", _TYPE_OPT, cap, 0, 0)
         return bytes(msg)
+
+    # -- outbound transfer ---------------------------------------------
+
+    def _release_transfer_stream(self):
+        """Return a finished stream's slot; called by stream cleanup."""
+        with self._lock:
+            if self._streams > 0:
+                self._streams -= 1
+
+    def open_transfer(self, query):
+        """Answer one AXFR/IXFR request from an already-open TCP connection.
+
+        ``query`` and the yielded messages carry no TCP length prefix; the
+        caller frames every message with a two-byte network-order length.
+        Validation and state errors are raised before any message is
+        produced; a successful call captures the served image and answer
+        so later refreshes, eviction, expiry or ``close()`` cannot change
+        it.  At most two streams may be outstanding on this instance.
+        """
+        request = _parse_transfer_query(query, self.origin)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("secondary zone is closed")
+            mirror = self._mirror
+            if mirror is None or not mirror.alive(self.clock()):
+                raise RuntimeError("secondary zone is not synchronized")
+            # Decide deliverability first: an illegal serial (e.g. exactly
+            # half the serial space) is a ValueError even when slots are
+            # full, so only a legal deliverable request reports busy.
+            plan = self._transfer_plan(request, mirror)
+            if self._streams >= _MAX_TRANSFER_STREAMS:
+                raise DNSBusyError("too many open transfer streams")
+            self._streams += 1
+        messages = self._serialize_transfer(request, plan, mirror)
+        return _TransferStream(self, messages)
+
+    def _transfer_plan(self, request, mirror):
+        """Decide what an accepted transfer request should deliver.
+
+        Returns ``("full", None)`` for a full AXFR-style sequence,
+        ``("soa", None)`` for the lone current SOA, or
+        ``("ixfr", steps)`` with the captured retained step suffix that
+        starts exactly at the requester's serial.  The requester's serial
+        is compared with the 32-bit serial-space order.
+        """
+        if request.qtype == _TYPE_AXFR:
+            return "full", None
+        delta = (mirror.serial - request.serial) % _SERIAL_WRAP
+        if delta == _SERIAL_HALF:
+            raise ValueError("IXFR serial differs by half the serial space")
+        if delta == 0 or delta >= _SERIAL_HALF:
+            # Equal, or the requester is strictly newer: nothing to send.
+            return "soa", None
+        # The requester is strictly older; find the contiguous retained
+        # suffix beginning at its serial.  Any gap makes the whole answer
+        # fall back to a full AXFR-style record sequence.
+        history = self._history
+        for index, step in enumerate(history):
+            if step.old_serial == request.serial:
+                return "ixfr", list(history[index:])
+        return "full", None
+
+    def _serialize_transfer(self, request, plan, mirror):
+        """Yield wire messages for one captured transfer; lazily framed."""
+        mode, steps = plan
+        current_soa = _wire_rr(self.origin, _TYPE_SOA, mirror.soa_ttl,
+                               mirror.soa_rdata)
+        if mode == "soa":
+            yield self._transfer_message(request, [current_soa])
+            return
+        if mode == "ixfr":
+            records = []
+            for step in steps:
+                records.append(step.old_soa)
+                records.extend(step.deletions)
+                records.append(step.new_soa)
+                records.extend(step.additions)
+            yield self._transfer_message(request, [current_soa])
+            for message in self._chunk_messages(request, records):
+                yield message
+            yield self._transfer_message(request, [current_soa])
+            return
+        # Full AXFR-style sequence: opening SOA, every non-SOA record of the
+        # served image at its authoritative TTL, then the closing SOA.  The
+        # records are re-encoded lazily so a slow reader never forces the
+        # whole image into a second in-memory copy.
+        records = (_wire_rr(*record) for record in _mirror_non_soa(mirror))
+        yield self._transfer_message(request, [current_soa])
+        for message in self._chunk_messages(request, records):
+            yield message
+        yield self._transfer_message(request, [current_soa])
+
+    def _chunk_messages(self, request, records):
+        """Pack complete RRs into messages under the 16 KiB transfer cap.
+
+        Each message repeats the question, so its budget excludes the
+        fixed header-plus-question overhead.  Every message carries at
+        least one whole RR; names are uncompressed, so nothing in one
+        message can reference a name in another.
+        """
+        budget = _TRANSFER_MAX_MESSAGE - 12 - len(request.question)
+        pending = []
+        size = 0
+        for record in records:
+            length = len(record)
+            if pending and size + length > budget:
+                yield self._transfer_message(request, pending)
+                pending = []
+                size = 0
+            pending.append(record)
+            size += length
+        if pending:
+            yield self._transfer_message(request, pending)
+
+    def _transfer_message(self, request, records):
+        """Build one transfer response message with the captured question."""
+        flags = 0x8000 | 0x0400  # QR + AA, NOERROR, nothing else
+        msg = bytearray(struct.pack("!HHHHHH", request.txid, flags, 1,
+                                    len(records), 0, 0))
+        msg += request.question
+        for record in records:
+            msg += record
+        return bytes(msg)
+
+
 
 
 class DNSCache:
